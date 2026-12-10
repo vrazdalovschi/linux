@@ -142,17 +142,69 @@
  * under pongoOS with the word at 0x4f0000ff. Arm and wake-test therefore only
  * warn about bit 28, and refuse any other difference from this value.
  */
+struct sep_regs {
+	u16 mbox;
+	u16 wrap_mask_set;
+	u16 wrap_mask_clr;
+	u16 mirror_set;
+	u16 mirror_clr;
+	u16 inbox_ctl;
+	u16 outbox_ctl;
+	u16 cpu_ctrl;
+	u16 cpu_status;
+	u16 core_regs[5];
+};
+
+static const struct sep_regs sep_regs_v2 = {
+	.mbox = SEP_MBOX_OFFSET,
+	.wrap_mask_set = SEP_WRAP_MASK_SET,
+	.wrap_mask_clr = SEP_WRAP_MASK_CLR,
+	.mirror_set = SEP_WRAP_MIRROR_SET,
+	.mirror_clr = SEP_WRAP_MIRROR_CLR,
+	.inbox_ctl = SEP_WRAP_INBOX_CTL,
+	.outbox_ctl = SEP_WRAP_OUTBOX_CTL,
+	.cpu_ctrl = 0x44,
+	.cpu_status = 0xb88,
+	.core_regs = { 0x28, 0x44, 0xb88, SEP_WRAP_INBOX_CTL, SEP_WRAP_OUTBOX_CTL },
+};
+
+/*
+ * AppleA7IOPV1 (T7000 / A8, ADT reg window 0x2000): mailbox at +0x1000,
+ * CPU control at +0x28 (RUN bit 4), CPU status at +0xb88, no IRQ mirror.
+ */
+static const struct sep_regs sep_regs_v1 = {
+	.mbox = 0x1000,
+	.wrap_mask_set = 0x1000,
+	.wrap_mask_clr = 0x1004,
+	.mirror_set = 0,
+	.mirror_clr = 0,
+	.inbox_ctl = 0x1008,
+	.outbox_ctl = 0x1020,
+	.cpu_ctrl = 0x28,
+	.cpu_status = 0xb88,
+	.core_regs = { 0x28, 0x28, 0xb88, 0x1008, 0x1020 },
+};
+
 struct sep_soc_data {
+	const struct sep_regs *regs;
 	u32 handoff;
 	u64 dram_base;
 	bool alloc_root;
+	bool no_split_rom_tx;
 };
 
 static const struct sep_soc_data sep_s800x = {
+	.regs = &sep_regs_v2,
 	.handoff = 0x4f0000ff, .dram_base = 0x800000000ULL,
 };
 static const struct sep_soc_data sep_t8010 = {
+	.regs = &sep_regs_v2,
 	.handoff = 0x5f0000ff, .dram_base = 0x800000000ULL, .alloc_root = true,
+};
+static const struct sep_soc_data sep_t7000 = {
+	.regs = &sep_regs_v1,
+	.handoff = 0, .dram_base = 0x800000000ULL,
+	.alloc_root = true, .no_split_rom_tx = true,
 };
 
 /*
@@ -1084,6 +1136,8 @@ struct sep_a9 {
 	struct device *dev;
 	void __iomem *base;
 	void __iomem *mbox;
+	void __iomem *tz_regs;
+	void __iomem *fuse_regs;
 
 	struct mutex lock;		/* receive side: log, endpoint table */
 	struct mutex tx_lock;		/* AP->SEP FIFO */
@@ -1264,33 +1318,40 @@ struct sep_a9 {
 /* There is exactly one SEP on these A9 boards. */
 static struct sep_a9 *sep_a9_instance;
 
-/* Wrapper registers snapshotted around arming, in this order. */
-static const u16 sep_wrap_regs[SEP_WRAP_NREGS] = {
-	SEP_WRAP_MASK_SET, SEP_WRAP_MASK_CLR, SEP_WRAP_MIRROR_SET,
-	SEP_WRAP_MIRROR_CLR, SEP_WRAP_INBOX_CTL, SEP_WRAP_OUTBOX_CTL,
-};
-
 static void sep_wrap_snapshot(struct sep_a9 *sep, u32 *v)
 {
-	unsigned int i;
+	const struct sep_regs *r = sep->soc->regs;
 
-	for (i = 0; i < SEP_WRAP_NREGS; i++)
-		v[i] = readl(sep->base + sep_wrap_regs[i]);
+	v[0] = readl(sep->base + r->wrap_mask_set);
+	v[1] = readl(sep->base + r->wrap_mask_clr);
+	v[2] = r->mirror_set ? readl(sep->base + r->mirror_set) : 0;
+	v[3] = r->mirror_clr ? readl(sep->base + r->mirror_clr) : 0;
+	v[4] = readl(sep->base + r->inbox_ctl);
+	v[5] = readl(sep->base + r->outbox_ctl);
 }
 
-static int sep_wrap_print(char *buf, size_t size, const u32 *v)
+static int sep_wrap_print(const struct sep_a9 *sep, char *buf, size_t size,
+			  const u32 *v)
 {
+	const struct sep_regs *r = sep->soc->regs;
+
+	if (!r->mirror_set)
+		return scnprintf(buf, size,
+				 "set%x=%08x clr%x=%08x snd%x=%08x rcv%x=%08x",
+				 r->wrap_mask_set, v[0], r->wrap_mask_clr, v[1],
+				 r->inbox_ctl, v[4], r->outbox_ctl, v[5]);
 	return scnprintf(buf, size,
-			 "set4000=%08x clr4004=%08x setc00=%08x clrc04=%08x snd4008=%08x rcv4020=%08x",
-			 v[0], v[1], v[2], v[3], v[4], v[5]);
+			 "set%x=%08x clr%x=%08x set%x=%08x clr%x=%08x snd%x=%08x rcv%x=%08x",
+			 r->wrap_mask_set, v[0], r->wrap_mask_clr, v[1],
+			 r->mirror_set, v[2], r->mirror_clr, v[3],
+			 r->inbox_ctl, v[4], r->outbox_ctl, v[5]);
 }
 
-static const u16 sep_core_regs[SEP_CORE_NREGS] = {
-	0x28, 0x44, 0xb88, SEP_WRAP_INBOX_CTL, SEP_WRAP_OUTBOX_CTL,
-};
-
-static int sep_core_print(char *buf, size_t size, const struct sep_core_snap *s)
+static int sep_core_print(const struct sep_a9 *sep, char *buf, size_t size,
+			  const struct sep_core_snap *s)
 {
+	const struct sep_regs *r = sep->soc->regs;
+
 	if (!s->taken)
 		return scnprintf(buf, size, "not taken");
 	if (s->pmgr_ret)
@@ -1300,9 +1361,10 @@ static int sep_core_print(char *buf, size_t size, const struct sep_core_snap *s)
 		return scnprintf(buf, size, "pmgr=%08x (not on), SEP not read",
 				 s->pmgr);
 	return scnprintf(buf, size,
-			 "pmgr=%08x sep28=%08x sep44=%08x sepb88=%08x snd4008=%08x rcv4020=%08x",
-			 s->pmgr, s->reg[0], s->reg[1], s->reg[2], s->reg[3],
-			 s->reg[4]);
+			 "pmgr=%08x sep%x=%08x cpu%x=%08x sepb88=%08x snd%x=%08x rcv%x=%08x",
+			 s->pmgr, r->core_regs[0], s->reg[0], r->core_regs[1],
+			 s->reg[1], s->reg[2], r->core_regs[3], s->reg[3],
+			 r->core_regs[4], s->reg[4]);
 }
 
 /* snd_sts/recv_sts: bit 17 empty, bit 16 full */
@@ -1975,7 +2037,7 @@ static noinline int sep_post_word(struct sep_a9 *sep, u64 msg,
 		dev_warn(sep->dev,
 			 "tx FIFO full (snd_sts=%#x), message not sent\n", sts);
 	} else {
-		if (mode == SEP_TX_BOOT_SPLIT) {
+		if (mode == SEP_TX_BOOT_SPLIT && !sep->soc->no_split_rom_tx) {
 			/* mailbox_write_split32: low half, then high half. */
 			writel(lower_32_bits(msg), sep->mbox + SEP_MBOX_SND);
 			writel(upper_32_bits(msg), sep->mbox + SEP_MBOX_SND + sizeof(u32));
@@ -3989,7 +4051,7 @@ static ssize_t sep_dbg_fifo_read(struct file *file, char __user *ubuf,
 				 "running=1\nap->sep snd_sts=%#x (%s)\nsep->ap recv_sts=%#x (%s)\nnow   ",
 				 v[4], sep_fifo_state(v[4]),
 				 v[5], sep_fifo_state(v[5]));
-		len += sep_wrap_print(buf + len, size - len, v);
+		len += sep_wrap_print(sep, buf + len, size - len, v);
 		len += scnprintf(buf + len, size - len, "\n");
 	} else {
 		len += scnprintf(buf + len, size - len,
@@ -4003,6 +4065,7 @@ static ssize_t sep_dbg_fifo_read(struct file *file, char __user *ubuf,
 	else
 		len += scnprintf(buf + len, size - len,
 				 "pmgr now=%08x (%s %08x)\n", ps,
+				 !sep->soc->handoff ? "unpinned" :
 				 ps == sep->soc->handoff ? "handoff" :
 				 !((ps ^ sep->soc->handoff) & ~SEP_PS_AUTO_ENABLE) ?
 				 "handoff+AUTO" : "NOT handoff",
@@ -4014,12 +4077,12 @@ static ssize_t sep_dbg_fifo_read(struct file *file, char __user *ubuf,
 				 sep->pwrstate,
 				 FIELD_GET(SEP_PS_ACTUAL, sep->pwrstate),
 				 FIELD_GET(SEP_PS_TARGET, sep->pwrstate));
-		len += sep_wrap_print(buf + len, size - len, sep->wrap_before);
+		len += sep_wrap_print(sep, buf + len, size - len, sep->wrap_before);
 		len += scnprintf(buf + len, size - len,
-				 "\nrmw4020 read=%08x wrote=%08x\nafter  ",
-				 sep->outbox_read,
+				 "\nrmw%x read=%08x wrote=%08x\nafter  ",
+				 sep->soc->regs->outbox_ctl, sep->outbox_read,
 				 sep->outbox_read | SEP_WRAP_OUTBOX_EN);
-		len += sep_wrap_print(buf + len, size - len, sep->wrap_after);
+		len += sep_wrap_print(sep, buf + len, size - len, sep->wrap_after);
 		len += scnprintf(buf + len, size - len, "\n");
 	} else {
 		len += scnprintf(buf + len, size - len, "arm: never\n");
@@ -4036,11 +4099,11 @@ static ssize_t sep_dbg_fifo_read(struct file *file, char __user *ubuf,
 		len += scnprintf(buf + len, size - len, "drain: none yet\n");
 
 	len += scnprintf(buf + len, size - len, "probe      ");
-	len += sep_core_print(buf + len, size - len, &sep->probe_snap);
+	len += sep_core_print(sep, buf + len, size - len, &sep->probe_snap);
 	len += scnprintf(buf + len, size - len, "\narm before ");
-	len += sep_core_print(buf + len, size - len, &sep->arm_snap);
+	len += sep_core_print(sep, buf + len, size - len, &sep->arm_snap);
 	len += scnprintf(buf + len, size - len, "\narm after  ");
-	len += sep_core_print(buf + len, size - len, &sep->arm_after_snap);
+	len += sep_core_print(sep, buf + len, size - len, &sep->arm_after_snap);
 	len += scnprintf(buf + len, size - len, "\nwake-test: %s\n",
 			 sep_wake_result(sep));
 	mutex_unlock(&sep->cfg_lock);
@@ -4400,7 +4463,8 @@ static int sep_pwrstate_gate(struct sep_a9 *sep, u32 ps, const char *what)
 			ps & SEP_PS_RESET ? " reset" : "");
 		return -EIO;
 	}
-	if ((ps ^ sep->soc->handoff) & ~SEP_PS_AUTO_ENABLE) {
+	if (sep->soc->handoff &&
+	    ((ps ^ sep->soc->handoff) & ~SEP_PS_AUTO_ENABLE)) {
 		dev_err(sep->dev, "%s refused: pwrstate=%08x differs from the pongoOS handoff word %08x beyond AUTO_ENABLE, SEP untouched\n",
 			what, ps, sep->soc->handoff);
 		return -EIO;
@@ -4413,11 +4477,12 @@ static int sep_pwrstate_gate(struct sep_a9 *sep, u32 ps, const char *what)
 
 /*
  * Read-only snapshot, the counterpart of pongoOS "peek": the PMGR word, then
- * SEP +0x28, +0x44, +0xb88, +0x4008 and +0x4020, but only if the PMGR word
- * says actual on and no reset (a read of the powered-down block can stall).
+ * the per-SoC SEP core registers, but only if the PMGR word says actual on and
+ * no reset (a read of the powered-down block can stall).
  */
 static void sep_core_snapshot(struct sep_a9 *sep, struct sep_core_snap *s)
 {
+	const struct sep_regs *r = sep->soc->regs;
 	unsigned int i;
 
 	memset(s, 0, sizeof(*s));
@@ -4427,29 +4492,14 @@ static void sep_core_snapshot(struct sep_a9 *sep, struct sep_core_snap *s)
 	    (s->pmgr & SEP_PS_RESET))
 		return;
 	for (i = 0; i < SEP_CORE_NREGS; i++)
-		s->reg[i] = readl(sep->base + sep_core_regs[i]);
+		s->reg[i] = readl(sep->base + r->core_regs[i]);
 	s->valid = true;
 }
 
-/*
- * Arm: AppleA7IOPV2 wrapper activation as AppleA7IOP::start performs it after
- * setActive(true). Mask the four known
- * sources in both views, unmask bit 0 (inbox) then bit 12 (outbox) in both
- * views, set +0x4020 bit 0 by read-modify-write, read back to flush. The old
- * arm cleared only bit 12 in the primary view: a sepOS waiting in WFI then
- * never saw the AP->SEP words (14:00 run, five words left queued for 40 s).
- *
- * setActive(true) has no SEP-local MMIO equivalent, so the PMGR word must be
- * the pongoOS handoff value 0x4f0000ff (sep_pwrstate_gate): on and out of
- * reset. AUTO_ENABLE (bit 28) only draws a warning and is not repaired; any
- * other difference is refused and nothing is touched. No PMGR, CPU RUN
- * (+0x44), NMI, reset or auto-boot write; +0x4008 is never written and +0x4020
- * only gains bit 0. The core registers are snapshotted before and after so
- * that can be checked. Called with cfg_lock held.
- */
 static int sep_arm(struct sep_a9 *sep)
 {
 	struct sep_core_snap *pre = &sep->arm_snap, *post = &sep->arm_after_snap;
+	const struct sep_regs *r = sep->soc->regs;
 	void __iomem *b = sep->base;
 	u32 ps, v;
 	char line[192];
@@ -4468,52 +4518,56 @@ static int sep_arm(struct sep_a9 *sep)
 	dev_info(sep->dev, "arm: sep power domain on (pwrstate=%08x)\n", ps);
 
 	sep_core_snapshot(sep, pre);
-	sep_core_print(line, sizeof(line), pre);
+	sep_core_print(sep, line, sizeof(line), pre);
 	dev_info(sep->dev, "arm: core before %s\n", line);
 
 	sep_wrap_snapshot(sep, sep->wrap_before);
-	sep_wrap_print(line, sizeof(line), sep->wrap_before);
+	sep_wrap_print(sep, line, sizeof(line), sep->wrap_before);
 	dev_info(sep->dev, "arm: before %s\n", line);
 
-	writel(SEP_WRAP_MASK_ALL, b + SEP_WRAP_MASK_SET);
-	writel(SEP_WRAP_MASK_ALL, b + SEP_WRAP_MIRROR_SET);
-	writel(SEP_WRAP_INBOX_IRQ, b + SEP_WRAP_MASK_CLR);
-	writel(SEP_WRAP_INBOX_IRQ, b + SEP_WRAP_MIRROR_CLR);
-	writel(SEP_WRAP_OUTBOX_IRQ, b + SEP_WRAP_MASK_CLR);
-	writel(SEP_WRAP_OUTBOX_IRQ, b + SEP_WRAP_MIRROR_CLR);
-	v = readl(b + SEP_WRAP_OUTBOX_CTL);
-	writel(v | SEP_WRAP_OUTBOX_EN, b + SEP_WRAP_OUTBOX_CTL);
+	writel(SEP_WRAP_MASK_ALL, b + r->wrap_mask_set);
+	if (r->mirror_set)
+		writel(SEP_WRAP_MASK_ALL, b + r->mirror_set);
+	writel(SEP_WRAP_INBOX_IRQ, b + r->wrap_mask_clr);
+	if (r->mirror_clr)
+		writel(SEP_WRAP_INBOX_IRQ, b + r->mirror_clr);
+	writel(SEP_WRAP_OUTBOX_IRQ, b + r->wrap_mask_clr);
+	if (r->mirror_clr)
+		writel(SEP_WRAP_OUTBOX_IRQ, b + r->mirror_clr);
+	v = readl(b + r->outbox_ctl);
+	writel(v | SEP_WRAP_OUTBOX_EN, b + r->outbox_ctl);
 	/* flush the posted writes before any mailbox word can follow */
-	readl(b + SEP_WRAP_OUTBOX_CTL);
+	readl(b + r->outbox_ctl);
 	mb();
 
 	sep->outbox_read = v;
 	sep_wrap_snapshot(sep, sep->wrap_after);
 	sep->armed_once = true;
-	dev_info(sep->dev, "arm: wrote 4000=%x c00=%x 4004=%x c04=%x 4004=%x c04=%x 4020=%08x (read %08x)\n",
-		 SEP_WRAP_MASK_ALL, SEP_WRAP_MASK_ALL, SEP_WRAP_INBOX_IRQ,
-		 SEP_WRAP_INBOX_IRQ, SEP_WRAP_OUTBOX_IRQ, SEP_WRAP_OUTBOX_IRQ,
-		 v | SEP_WRAP_OUTBOX_EN, v);
-	sep_wrap_print(line, sizeof(line), sep->wrap_after);
+	dev_info(sep->dev, "arm: wrote %x=%x %x=%x/%x %x=%08x (read %08x, mirror=%u)\n",
+		 r->wrap_mask_set, SEP_WRAP_MASK_ALL,
+		 r->wrap_mask_clr, SEP_WRAP_INBOX_IRQ, SEP_WRAP_OUTBOX_IRQ,
+		 r->outbox_ctl, v | SEP_WRAP_OUTBOX_EN, v,
+		 (unsigned int)(r->mirror_set != 0));
+	sep_wrap_print(sep, line, sizeof(line), sep->wrap_after);
 	dev_info(sep->dev, "arm: after %s (AP->SEP FIFO %s)\n", line,
 		 sep_fifo_state(sep->wrap_after[4]));
 
 	sep_core_snapshot(sep, post);
-	sep_core_print(line, sizeof(line), post);
+	sep_core_print(sep, line, sizeof(line), post);
 	dev_info(sep->dev, "arm: core after %s\n", line);
 	if (post->pmgr_ret || post->pmgr != ps)
 		dev_warn(sep->dev, "arm: PMGR sep word changed during arm: %08x -> %08x\n",
 			 ps, post->pmgr);
 	if (pre->valid && post->valid) {
 		if (pre->reg[1] != post->reg[1])
-			dev_warn(sep->dev, "arm: CPU control +0x44 changed %08x -> %08x\n",
-				 pre->reg[1], post->reg[1]);
+			dev_warn(sep->dev, "arm: CPU control +0x%x changed %08x -> %08x\n",
+				 r->cpu_ctrl, pre->reg[1], post->reg[1]);
 		if ((pre->reg[3] ^ post->reg[3]) & BIT(0))
-			dev_warn(sep->dev, "arm: +0x4008 bit 0 changed %08x -> %08x\n",
-				 pre->reg[3], post->reg[3]);
+			dev_warn(sep->dev, "arm: +0x%x bit 0 changed %08x -> %08x\n",
+				 r->inbox_ctl, pre->reg[3], post->reg[3]);
 		if (!(post->reg[4] & SEP_WRAP_OUTBOX_EN))
-			dev_warn(sep->dev, "arm: +0x4020 bit 0 clear after arm (%08x)\n",
-				 post->reg[4]);
+			dev_warn(sep->dev, "arm: +0x%x bit 0 clear after arm (%08x)\n",
+				 r->outbox_ctl, post->reg[4]);
 	}
 	return 0;
 }
@@ -5290,20 +5344,19 @@ static int sep_boot_capture(struct sep_a9 *sep)
 
 static int sep_boot_tz(struct sep_a9 *sep, u64 *tz_base, u64 *tz_size)
 {
-	struct platform_device *pdev = to_platform_device(sep->dev);
 	struct seq_buf *log = &sep->boot->log;
 	struct resource r;
-	void __iomem *tz, *fuse;
+	void __iomem *tz = sep->tz_regs;
+	void __iomem *fuse = sep->fuse_regs;
 	u32 first, last, locked, v;
 	u64 base, size;
 	int ret;
 
-	tz = devm_platform_ioremap_resource_byname(pdev, "tz");
-	if (IS_ERR(tz)) {
+	if (!tz) {
 		seq_buf_puts(log, "stop: TZ register mapping unavailable\n");
-		return PTR_ERR(tz);
+		return -ENODEV;
 	}
-	/* tz0_base, tz0_size, tz0_is_locked: A9 page indices, inclusive end. */
+	/* tz0_base, tz0_size, tz0_is_locked: 4K page indices, inclusive end. */
 	first = readl(tz);
 	last = readl(tz + 4);
 	locked = readl(tz + 16);
@@ -5331,10 +5384,9 @@ static int sep_boot_tz(struct sep_a9 *sep, u64 *tz_base, u64 *tz_size)
 		seq_buf_puts(log, "stop: TZ0 overlaps Linux system RAM\n");
 		return -ERANGE;
 	}
-	fuse = devm_platform_ioremap_resource_byname(pdev, "fuse-lock");
-	if (IS_ERR(fuse)) {
+	if (!fuse) {
 		seq_buf_puts(log, "stop: AP fuse lock mapping unavailable\n");
-		return PTR_ERR(fuse);
+		return -ENODEV;
 	}
 	/* sep_xnu_cmd -> fuse_lock: AP fuse word 1 bit 31, independent of TZ. */
 	v = readl(fuse);
@@ -5741,6 +5793,63 @@ static ssize_t sep_boot_wake_write(struct file *file, const char __user *buf,
 	return ret ?: count;
 }
 
+static ssize_t sep_dbg_tz_status_read(struct file *file, char __user *ubuf,
+				      size_t count, loff_t *ppos)
+{
+	struct sep_a9 *sep = file->private_data;
+	char buf[512];
+	ssize_t len = 0;
+
+	if (sep->tz_regs) {
+		u32 tz0_first = readl(sep->tz_regs + 0x00);
+		u32 tz0_last = readl(sep->tz_regs + 0x04);
+		u32 tz1_first = readl(sep->tz_regs + 0x08);
+		u32 tz1_last = readl(sep->tz_regs + 0x0c);
+		u32 tz0_lock = readl(sep->tz_regs + 0x10);
+		u32 tz1_lock = readl(sep->tz_regs + 0x14);
+		u64 tz0_base = sep->soc->dram_base + ((u64)tz0_first << 12);
+		u64 tz0_size = tz0_last < tz0_first ? 0 :
+			((u64)tz0_last - tz0_first + 1) << 12;
+		u64 tz1_base = sep->soc->dram_base + ((u64)tz1_first << 12);
+		u64 tz1_size = tz1_last < tz1_first ? 0 :
+			((u64)tz1_last - tz1_first + 1) << 12;
+		int overlap = tz0_size ? region_intersects(tz0_base, tz0_size,
+							   IORESOURCE_SYSTEM_RAM,
+							   IORES_DESC_NONE) : -1;
+
+		len += scnprintf(buf + len, sizeof(buf) - len,
+				 "tz0 %s raw=%08x..%08x base=%llx size=%llx ram_disjoint=%d\n",
+				 tz0_lock ? "locked" : "UNLOCKED",
+				 tz0_first, tz0_last, tz0_base, tz0_size,
+				 overlap == REGION_DISJOINT);
+		len += scnprintf(buf + len, sizeof(buf) - len,
+				 "tz1 %s raw=%08x..%08x base=%llx size=%llx\n",
+				 tz1_lock ? "locked" : "UNLOCKED",
+				 tz1_first, tz1_last, tz1_base, tz1_size);
+	} else {
+		len += scnprintf(buf + len, sizeof(buf) - len, "tz: unmapped\n");
+	}
+
+	if (sep->fuse_regs) {
+		u32 v = readl(sep->fuse_regs);
+
+		len += scnprintf(buf + len, sizeof(buf) - len,
+				 "fuse_lock=%08x locked=%u\n",
+				 v, (unsigned int)!!(v & BIT(31)));
+	} else {
+		len += scnprintf(buf + len, sizeof(buf) - len,
+				 "fuse_lock: unmapped\n");
+	}
+
+	return simple_read_from_buffer(ubuf, count, ppos, buf, len);
+}
+
+static const struct file_operations sep_dbg_tz_status_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.read = sep_dbg_tz_status_read,
+};
+
 static const struct file_operations sep_boot_fops = {
 	.owner = THIS_MODULE,
 	.open = simple_open,
@@ -5765,6 +5874,8 @@ static void sep_debugfs_init(struct sep_a9 *sep)
 	debugfs_create_file("boot-firmware", 0200, sep->dbg, sep, &sep_upload_fops);
 	debugfs_create_file("boot", 0600, sep->dbg, sep, &sep_boot_fops);
 	debugfs_create_file("boot-wake", 0200, sep->dbg, sep, &sep_boot_wake_fops);
+	debugfs_create_file("tz-status", 0444, sep->dbg, sep,
+			    &sep_dbg_tz_status_fops);
 	debugfs_create_file("status", 0444, sep->dbg, sep, &sep_dbg_status_fops);
 	debugfs_create_file("log", 0444, sep->dbg, sep, &sep_dbg_log_fops);
 	debugfs_create_file("endpoints", 0444, sep->dbg, sep,
@@ -5849,7 +5960,20 @@ static int sep_probe(struct platform_device *pdev)
 	if (IS_ERR(sep->base))
 		return PTR_ERR(sep->base);
 
-	sep->mbox = sep->base + SEP_MBOX_OFFSET;
+	sep->mbox = sep->base + sep->soc->regs->mbox;
+
+	if (platform_get_resource_byname(pdev, IORESOURCE_MEM, "tz")) {
+		void __iomem *tz = devm_platform_ioremap_resource_byname(pdev, "tz");
+
+		if (!IS_ERR(tz))
+			sep->tz_regs = tz;
+	}
+	if (platform_get_resource_byname(pdev, IORESOURCE_MEM, "fuse-lock")) {
+		void __iomem *fuse = devm_platform_ioremap_resource_byname(pdev, "fuse-lock");
+
+		if (!IS_ERR(fuse))
+			sep->fuse_regs = fuse;
+	}
 
 	/*
 	 * No SEP write here; the mailbox is armed through debugfs start. The
@@ -5858,7 +5982,7 @@ static int sep_probe(struct platform_device *pdev)
 	 * PMGR word is the one the bootloader chain left.
 	 */
 	sep_core_snapshot(sep, &sep->probe_snap);
-	sep_core_print(line, sizeof(line), &sep->probe_snap);
+	sep_core_print(sep, line, sizeof(line), &sep->probe_snap);
 	dev_info(&pdev->dev, "probe: %s\n", line);
 
 	platform_set_drvdata(pdev, sep);
@@ -5880,9 +6004,9 @@ static int sep_probe(struct platform_device *pdev)
 	dev_info(&pdev->dev, "mailbox at %px (sep %px), unarmed\n", sep->mbox,
 		 sep->base);
 	dev_info(&pdev->dev, "tx: one 64-bit store per message to +0x%x (writeq)\n",
-		 SEP_MBOX_OFFSET + SEP_MBOX_SND);
+		 sep->soc->regs->mbox + SEP_MBOX_SND);
 	dev_info(&pdev->dev, "rx: one 64-bit load per message from +0x%x (readq, nonempty only)\n",
-		 SEP_MBOX_OFFSET + SEP_MBOX_RECV);
+		 sep->soc->regs->mbox + SEP_MBOX_RECV);
 	return 0;
 }
 
@@ -5934,6 +6058,7 @@ static void sep_remove(struct platform_device *pdev)
 }
 
 static const struct of_device_id sep_of_match[] = {
+	{ .compatible = "apple,t7000-sep", .data = &sep_t7000 },
 	{ .compatible = "apple,s8000-sep", .data = &sep_s800x },
 	{ .compatible = "apple,s8003-sep", .data = &sep_s800x },
 	{ .compatible = "apple,t8010-sep", .data = &sep_t8010 },
@@ -5993,8 +6118,9 @@ static int __init sep_init(void)
 		return platform_driver_register(&sep_driver);
 	}
 
-	/* T8010 has no board-independent fallback device. */
-	if (of_machine_is_compatible("apple,t8010"))
+	/* T7000 and T8010 have no board-independent fallback device. */
+	if (of_machine_is_compatible("apple,t7000") ||
+	    of_machine_is_compatible("apple,t8010"))
 		return platform_driver_register(&sep_driver);
 
 	sep_pdev = platform_device_register_simple("sep-a9", -1, res,
