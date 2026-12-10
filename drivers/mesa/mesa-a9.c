@@ -650,6 +650,17 @@ struct mesa_variant {
 	u32 frame_len, fallback_len, subarray_len;
 	u32 on_gap_ms, on_delay_ms, off_gap_ms, off_delay_ms;
 	bool sanddollar;
+	bool vdd_1v8_optional;
+};
+
+static const struct mesa_variant mesa_t7000 = {
+	.id_min = MESA_A9_SENSOR_ID, .id_max = MESA_A9_SENSOR_ID,
+	.status_mask = 0xff, .patch_state = MESA_A9_MODE1_SENSOR_TYPE,
+	.counter_len = MESA_A9_COUNTER_CHALLENGE_LEN, .param_opcode = 0x50,
+	.param_max = MESA_A9_ENCRYPTED_PARAM_MAX, .pair_failcode = MESA_A9_FAILCODE_TYPE1,
+	.frame_len = MESA_A9_FRAME_LEN, .on_gap_ms = 0, .on_delay_ms = 100,
+	.off_gap_ms = 0, .off_delay_ms = 100,
+	.vdd_1v8_optional = true,
 };
 
 static const struct mesa_variant mesa_s8000 = {
@@ -885,7 +896,7 @@ static int mesa_a9_power_on_locked(struct mesa_a9 *mesa)
 		return 0;
 	}
 
-	if (!mesa->vdd_1v8_on) {
+	if (mesa->vdd_1v8 && !mesa->vdd_1v8_on) {
 		ret = regulator_enable(mesa->vdd_1v8);
 		if (ret) {
 			dev_err(mesa->dev, "1v8 enable failed: %d\n", ret);
@@ -895,14 +906,15 @@ static int mesa_a9_power_on_locked(struct mesa_a9 *mesa)
 		enabled_1v8 = true;
 	}
 
-	usleep_range(mesa->on_gap_us, mesa->on_gap_us + 250);
+	if (mesa->vdd_1v8 && mesa->on_gap_us)
+		usleep_range(mesa->on_gap_us, mesa->on_gap_us + 250);
 
 	if (!mesa->vdd_3v0_on) {
 		ret = regulator_enable(mesa->vdd_3v0);
 		if (ret) {
 			dev_err(mesa->dev,
-				"3v0 enable failed: %d; rolling 1v8 back off\n",
-				ret);
+				"3v0 enable failed: %d%s\n",
+				ret, enabled_1v8 ? "; rolling 1v8 back off" : "");
 			if (enabled_1v8 && !regulator_disable(mesa->vdd_1v8))
 				mesa->vdd_1v8_on = false;
 			return ret;
@@ -912,11 +924,12 @@ static int mesa_a9_power_on_locked(struct mesa_a9 *mesa)
 
 	msleep(mesa->on_delay_ms);
 	WRITE_ONCE(mesa->powered, true);
-	/* Keep a potentially floating sensor IRQ disabled until both rails have
+	/* Keep a potentially floating sensor IRQ disabled until supplies have
 	 * settled. Firmware owns its trigger type; this only controls delivery.
 	 */
 	mesa_a9_irq_enable_locked(mesa);
-	dev_info(mesa->dev, "power on: 1v8 then 3v0 (%u ms settle)\n",
+	dev_info(mesa->dev, "power on: %s (%u ms settle)\n",
+		 mesa->vdd_1v8 ? "1v8 then 3v0" : "3v0 only",
 		 mesa->on_delay_ms);
 
 	return 0;
@@ -940,10 +953,10 @@ static void mesa_a9_power_off_locked(struct mesa_a9 *mesa)
 			mesa->vdd_3v0_on = false;
 	}
 
-	if (any)
+	if (any && mesa->vdd_1v8 && mesa->off_gap_us)
 		usleep_range(mesa->off_gap_us, mesa->off_gap_us + 250);
 
-	if (mesa->vdd_1v8_on) {
+	if (mesa->vdd_1v8 && mesa->vdd_1v8_on) {
 		if (regulator_disable(mesa->vdd_1v8))
 			dev_err(mesa->dev, "1v8 disable failed\n");
 		else
@@ -958,7 +971,8 @@ static void mesa_a9_power_off_locked(struct mesa_a9 *mesa)
 
 	if (any) {
 		msleep(mesa->power_off_ms);
-		dev_info(mesa->dev, "power off: 3v0 then 1v8 (%u ms)\n",
+		dev_info(mesa->dev, "power off: %s (%u ms)\n",
+			 mesa->vdd_1v8 ? "3v0 then 1v8" : "3v0 only",
 			 mesa->power_off_ms);
 	}
 }
@@ -4262,10 +4276,21 @@ static int mesa_a9_probe(struct spi_device *spi)
 	spi_set_drvdata(spi, mesa);
 
 	/* Named supplies, in the same order the power-on sequence uses. */
-	mesa->vdd_1v8 = devm_regulator_get(dev, "vdd-1v8");
-	if (IS_ERR(mesa->vdd_1v8))
-		return dev_err_probe(dev, PTR_ERR(mesa->vdd_1v8),
-				     "vdd-1v8 supply\n");
+	if (mesa->variant->vdd_1v8_optional) {
+		mesa->vdd_1v8 = devm_regulator_get_optional(dev, "vdd-1v8");
+		if (IS_ERR(mesa->vdd_1v8)) {
+			if (PTR_ERR(mesa->vdd_1v8) == -ENODEV)
+				mesa->vdd_1v8 = NULL;
+			else
+				return dev_err_probe(dev, PTR_ERR(mesa->vdd_1v8),
+						     "vdd-1v8 supply\n");
+		}
+	} else {
+		mesa->vdd_1v8 = devm_regulator_get(dev, "vdd-1v8");
+		if (IS_ERR(mesa->vdd_1v8))
+			return dev_err_probe(dev, PTR_ERR(mesa->vdd_1v8),
+					     "vdd-1v8 supply\n");
+	}
 
 	mesa->vdd_3v0 = devm_regulator_get(dev, "vdd-3v0");
 	if (IS_ERR(mesa->vdd_3v0))
@@ -4378,6 +4403,7 @@ static void mesa_a9_shutdown(struct spi_device *spi)
 }
 
 static const struct of_device_id mesa_a9_of_match[] = {
+	{ .compatible = "apple,t7000-mesa", .data = &mesa_t7000 },
 	{ .compatible = "apple,s8000-mesa", .data = &mesa_s8000 },
 	{ .compatible = "apple,t8010-mesa", .data = &mesa_t8010 },
 	{ }
@@ -4385,6 +4411,7 @@ static const struct of_device_id mesa_a9_of_match[] = {
 MODULE_DEVICE_TABLE(of, mesa_a9_of_match);
 
 static const struct spi_device_id mesa_a9_spi_id[] = {
+	{ "t7000-mesa", (kernel_ulong_t)&mesa_t7000 },
 	{ "s8000-mesa", (kernel_ulong_t)&mesa_s8000 },
 	{ "t8010-mesa", (kernel_ulong_t)&mesa_t8010 },
 	{ }
