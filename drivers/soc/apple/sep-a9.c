@@ -1133,6 +1133,9 @@ struct sep_a9 {
 	void *upload;
 	size_t upload_size;
 	bool uploading, upload_failed;
+	/* Optional anti-replay token (NVRAM com.apple.System.sep.art), sent before the image. */
+	u8 art[SEP_BOOT_PAGE];
+	size_t art_size;
 	struct device *dev;
 	void __iomem *base;
 	void __iomem *mbox;
@@ -5423,7 +5426,7 @@ static int sep_a9_cold_boot(struct sep_a9 *sep)
 	struct resource r;
 	u64 tz_base = 0, tz_size = 0;
 	dma_addr_t dma;
-	struct page *fw, *root_page = NULL;
+	struct page *fw, *root_page = NULL, *art_page = NULL;
 	void *root;
 	phys_addr_t pa;
 	size_t size = PAGE_ALIGN(sep->upload_size);
@@ -5545,6 +5548,33 @@ static int sep_a9_cold_boot(struct sep_a9 *sep)
 	ret = sep_boot_expect(sep, 0x02, 0x66, 2, 50000);
 	if (ret)
 		goto out;
+
+	/*
+	 * AppleSEPBooter::bootSEP sends the ART (LoadSEPART, op 7, ack 0x6b)
+	 * page-aligned with only its page number; the ROM parses the DER.
+	 */
+	if (sep->art_size) {
+		art_page = alloc_page(GFP_KERNEL | __GFP_ZERO);
+		if (!art_page || upper_32_bits(page_to_phys(art_page) >> 12)) {
+			seq_buf_puts(&b->log, "stop: no page for the ART\n");
+			ret = -ENOMEM;
+			goto out;
+		}
+		memcpy(page_address(art_page), sep->art, sep->art_size);
+		dcache_clean_inval_poc((unsigned long)page_address(art_page),
+				       (unsigned long)page_address(art_page) + PAGE_SIZE);
+		mb();
+		__clear_bit(0x6b, b->seen);
+		ret = sep_boot_tx(sep, SEP_MSG(0xff, 1, 7, 0, page_to_phys(art_page) >> 12),
+				  SEP_TX_BOOT_SPLIT);
+		if (ret)
+			goto out;
+		ret = sep_boot_wait(sep, 0x6b, 60000);
+		if (ret)
+			goto out;
+		seq_buf_printf(&b->log, "sep: ART accepted len=%zu data=%x\n",
+			       sep->art_size, b->data[0x6b]);
+	}
 
 	/* sep_xnu_cmd: zero one SEP page with the 'null' root terminator. */
 	memset(root, 0, SEP_BOOT_PAGE);
@@ -5712,6 +5742,32 @@ static const struct file_operations sep_upload_fops = {
 	.release = sep_upload_release,
 };
 
+/* One write of the raw DER ART, before "go"; the page is never freed. */
+static ssize_t sep_art_write(struct file *file, const char __user *buf,
+			     size_t count, loff_t *pos)
+{
+	struct sep_a9 *sep = file->private_data;
+	ssize_t ret = count;
+
+	if (*pos || !count || count > sizeof(sep->art))
+		return -EINVAL;
+	mutex_lock(&sep->cfg_lock);
+	if (sep_boot_attempted)
+		ret = -EALREADY;
+	else if (copy_from_user(sep->art, buf, count))
+		ret = -EFAULT;
+	else
+		sep->art_size = count;
+	mutex_unlock(&sep->cfg_lock);
+	return ret;
+}
+
+static const struct file_operations sep_art_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.write = sep_art_write,
+};
+
 static ssize_t sep_boot_read(struct file *file, char __user *buf, size_t count, loff_t *pos)
 {
 	struct sep_a9 *sep = file->private_data;
@@ -5872,6 +5928,7 @@ static void sep_debugfs_init(struct sep_a9 *sep)
 	}
 
 	debugfs_create_file("boot-firmware", 0200, sep->dbg, sep, &sep_upload_fops);
+	debugfs_create_file("boot-art", 0200, sep->dbg, sep, &sep_art_fops);
 	debugfs_create_file("boot", 0600, sep->dbg, sep, &sep_boot_fops);
 	debugfs_create_file("boot-wake", 0200, sep->dbg, sep, &sep_boot_wake_fops);
 	debugfs_create_file("tz-status", 0444, sep->dbg, sep,
