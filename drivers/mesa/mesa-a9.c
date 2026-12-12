@@ -568,6 +568,89 @@ static inline enum mesa_a9_step mesa_a9_flow_next(
 }
 /* <<< MESA_A9_FLOW_CORE_END */
 
+/* >>> MESA_A9_LOCK_CORE_BEGIN (host-testable block) */
+/*
+ * Kind-1 lock-state bits for the T7000 sensor session. The decoder renders
+ * the latest push for the conductor and for dmesg, which the note requires
+ * as info+value; unknown bits are named bit<n> so a future SEP release
+ * cannot hide behind a silent mask.
+ */
+static const char *const mesa_a9_lock_state_names[10] = {
+	"DeviceLocked",		/* 0x001 */
+	"PasscodeLockout",	/* 0x002 */
+	"BioLockout",		/* 0x004 */
+	"UnlockTokenPresent",	/* 0x008 */
+	"BeforeFirstUnlock",	/* 0x010 */
+	"PasscodeValidated",	/* 0x020 */
+	"IdentificationLockout",	/* 0x040 */
+	"CatacombCorrupted",	/* 0x080 */
+	NULL,			/* 0x100: not observed on T7000 */
+	"ApplePayTokenPresent",	/* 0x200 */
+};
+
+/*
+ * Write "name1|name2|..." of the set bits into out, always NUL-terminating
+ * and truncating to size. Returns the bytes written, excluding the
+ * terminator.
+ */
+static int mesa_a9_lock_state_decode(u16 state, char *out, size_t size)
+{
+	size_t off = 0;
+	unsigned int i;
+	u16 bits = state;
+
+	if (!size)
+		return 0;
+	out[0] = '\0';
+	for (i = 0; i < 16 && bits; i++, bits >>= 1) {
+		const char *name = i < ARRAY_SIZE(mesa_a9_lock_state_names) ?
+				      mesa_a9_lock_state_names[i] : NULL;
+		char tmp[16];
+
+		if (!(bits & 1))
+			continue;
+		if (!name) {
+			snprintf(tmp, sizeof(tmp), "bit%u", i + 1);
+			name = tmp;
+		}
+		if (off + 1 >= size)
+			break;
+		off += scnprintf(out + off, size - off, "%s%s",
+				 off ? "|" : "", name);
+	}
+	return (int)off;
+}
+/* <<< MESA_A9_LOCK_CORE_END */
+
+/* >>> MESA_A9_FRESH_CORE_BEGIN (host-testable block) */
+/*
+ * The T7000 fresh-provisioning opt-in is a one-way-per-boot state machine:
+ * granting spends the boot's only window, clearing the flag never restores
+ * a spent window, and a re-grant of a still-open window is a no-op. The
+ * write handler adds the capability gate, the WRITE_ONCE stores and the
+ * audit logs around this.
+ */
+static int mesa_a9_fresh_optin_next(bool allowed, bool used, bool on,
+				    bool *next_allowed, bool *next_used)
+{
+	if (!on) {
+		*next_allowed = false;
+		*next_used = used;
+		return 0;
+	}
+	if (allowed) {
+		*next_allowed = true;
+		*next_used = used;
+		return 0;
+	}
+	if (used)
+		return -EPERM;
+	*next_allowed = true;
+	*next_used = true;
+	return 0;
+}
+/* <<< MESA_A9_FRESH_CORE_END */
+
 /* Never ask the bus for more than the ADT's spi-frequency. */
 #define MESA_A9_XFER_HZ_MAX	8000000
 
@@ -711,6 +794,8 @@ struct mesa_a9 {
 
 	bool armed;
 	bool arm_used;			/* arm is one-way per boot */
+	bool enroll_fresh_allowed;	/* opt-in: release the store gate this boot */
+	bool enroll_fresh_used;		/* opt-in window spent; one-way per boot */
 	bool powered;
 	bool vdd_1v8_on;
 	bool vdd_3v0_on;
@@ -827,6 +912,9 @@ struct mesa_a9 {
 	u8 match_dirt_on_sensor;
 	unsigned int match_notifications;
 	unsigned int match_background_fetches;
+	unsigned int lockstate_pushes;	/* kind-1 pushes drained this boot */
+	u32 lockstate_last_user;	/* info field of the latest kind-1 push */
+	u16 lockstate_last_value;	/* lock-state bits of the latest push */
 };
 
 /*
@@ -2426,8 +2514,23 @@ done:
 }
 
 /*
+ * Kind-1 lock-state pushes are the session's unlock evidence: log every one
+ * with its decoded bits (the note requires info+value) and keep the latest
+ * in the state node for the conductor to read before enrolment.
+ */
+static void mesa_a9_log_lock_state(struct device *dev, u32 user, u16 state)
+{
+	char names[192];
+
+	mesa_a9_lock_state_decode(state, names, sizeof(names));
+	dev_info(dev, "kind-1 lock-state push: user %u, state %#06x [%s]\n",
+		 user, state, names);
+}
+
+/*
  * Drain the self-contained SBIO service words already captured by sep-a9.
- * Kinds 1 and 2 update Apple's per-user caches and require no wire reply.
+ * Kinds 1 and 2 update Apple's per-user caches and require no wire reply;
+ * kind 1 is the lock-state push, logged and remembered for the conductor.
  * Kind 3 is the only observed notification that causes an immediate transfer:
  * Apple fetches one 3214-byte background result with command 0x21.
  */
@@ -2458,6 +2561,12 @@ static int mesa_a9_drain_notifications_locked(struct mesa_a9 *mesa,
 			dev_info(mesa->dev, "biometric device list announced during startup\n");
 			break;
 		case 1:
+			mesa->lockstate_pushes++;
+			mesa->lockstate_last_user = notification.data;
+			mesa->lockstate_last_value = notification.value;
+			mesa_a9_log_lock_state(mesa->dev, notification.data,
+					       notification.value);
+			break;
 		case 2:
 			break;
 		case 3:
@@ -3108,8 +3217,12 @@ static int mesa_a9_enroll_locked(struct mesa_a9 *mesa, unsigned int touches)
 
 	mesa->enroll_attempted = true;
 	if (mesa_bio_missing_store(mesa)) {
-		ret = -ENODATA;
-		goto out;
+		if (!READ_ONCE(mesa->enroll_fresh_allowed)) {
+			ret = -ENODATA;
+			goto out;
+		}
+		dev_warn(mesa->dev,
+			 "enroll: fresh-provisioning opt-in active on a missing/unrestored store\n");
 	}
 	ret = mesa_a9_drain_notifications_locked(mesa, true);
 	if (ret)
@@ -3244,8 +3357,14 @@ static int mesa_bio_start(struct mesa_a9 *mesa, const u8 *label, const u8 *nonce
 		ret = -EBUSY;
 	else
 		ret = mesa_bio_check_ready(mesa);
-	if (!ret && label && mesa_bio_missing_store(mesa))
-		ret = -ENODATA;
+	if (!ret && label && mesa_bio_missing_store(mesa)) {
+		if (!READ_ONCE(mesa->enroll_fresh_allowed)) {
+			ret = -ENODATA;
+		} else {
+			dev_warn(mesa->dev,
+				 "bio start: fresh-provisioning opt-in active on a missing/unrestored store\n");
+		}
+	}
 	if (!ret && label && bio->ids.count >= SEP_BIO_A9_CAPACITY)
 		ret = -ENOSPC;
 	if (ret)
@@ -4013,7 +4132,7 @@ static ssize_t mesa_a9_state_read(struct file *file, char __user *ubuf,
 	mutex_lock(&mesa->lock);
 	len = scnprintf(buf, 4096,
 			"mesa-a9: AP-side volatile patch and capture transport\n"
-			"armed=%u arm_used=%u powered=%u rail_1v8=%u rail_3v0=%u\n"
+			"armed=%u arm_used=%u enroll_fresh_allowed=%u enroll_fresh_used=%u powered=%u rail_1v8=%u rail_3v0=%u\n"
 			"spi_mode=%u mode_supported=%u configured=%u bus_hz=%u xfer_hz=%u\n"
 			"power_off_ms=%u\n"
 			"status_max_attempts=1 experiment=mesa-full4\n"
@@ -4031,9 +4150,11 @@ static ssize_t mesa_a9_state_read(struct file *file, char __user *ubuf,
 			"flow_status_parsed=%u flow_status_reported=%u flow_session_complete=%u flow_session_failed=%u flow_type3_retry_run=0 flow_extra_resets_run=0 flow_calibration_loaded=%u flow_calibration_complete=%u flow_serial_rejected=%u\n"
 			"capture_attempted=%u capture_complete=%u capture_len=%zu capture_result=%d capture_polls=%u frame_retained=0\n"
 			"relay_attempted=%u relay_complete=%u relay_result=%d relay_failed_cmd=%#x relay_sep_status=%#x relay_reply_len=%zu\n"
-			"match_result_fetched=%u match_identity_found=%u match_operation_state=%#x match_processing_error=%#x match_assessment=%#x match_feedback=%#x match_purpose=%#x match_image_eligible=%u match_dirt_on_sensor=%u match_notifications=%u match_background_fetches=%u opaque_results_retained=0\n",
+			"match_result_fetched=%u match_identity_found=%u match_operation_state=%#x match_processing_error=%#x match_assessment=%#x match_feedback=%#x match_purpose=%#x match_image_eligible=%u match_dirt_on_sensor=%u match_notifications=%u match_background_fetches=%u lockstate_pushes=%u lockstate_last_user=%u lockstate_last_value=%#06x opaque_results_retained=0\n",
 			(unsigned int)mesa->armed,
 			(unsigned int)mesa->arm_used,
+			(unsigned int)mesa->enroll_fresh_allowed,
+			(unsigned int)mesa->enroll_fresh_used,
 			(unsigned int)mesa->powered,
 			(unsigned int)mesa->vdd_1v8_on,
 			(unsigned int)mesa->vdd_3v0_on,
@@ -4117,7 +4238,10 @@ static ssize_t mesa_a9_state_read(struct file *file, char __user *ubuf,
 			(unsigned int)mesa->match_image_eligible,
 			(unsigned int)mesa->match_dirt_on_sensor,
 			mesa->match_notifications,
-			mesa->match_background_fetches);
+			mesa->match_background_fetches,
+			mesa->lockstate_pushes,
+			mesa->lockstate_last_user,
+			mesa->lockstate_last_value);
 	mutex_unlock(&mesa->lock);
 
 	ret = simple_read_from_buffer(ubuf, count, ppos, buf, len);
@@ -4336,6 +4460,51 @@ out:
 	return ret ? ret : count;
 }
 
+/*
+ * Opt-in for first-use provisioning on T7000: the enrolment paths refuse a
+ * missing or unrestored store (-ENODATA) until this flag releases them.
+ * Root only (CAP_SYS_RAWIO); like arm, one window per boot. The state node
+ * reports both flags.
+ */
+static ssize_t mesa_a9_enroll_fresh_write(struct file *file,
+					  const char __user *ubuf,
+					  size_t count, loff_t *ppos)
+{
+	struct mesa_a9 *mesa = file->private_data;
+	bool on, was_allowed, allowed, used;
+	int ret;
+
+	ret = kstrtobool_from_user(ubuf, count, &on);
+	if (ret)
+		return ret;
+
+	mutex_lock(&mesa->lock);
+	ret = mesa_a9_may_mutate();
+	if (ret)
+		goto out;
+
+	was_allowed = mesa->enroll_fresh_allowed;
+	ret = mesa_a9_fresh_optin_next(was_allowed, mesa->enroll_fresh_used,
+				       on, &allowed, &used);
+	if (ret) {
+		dev_warn(mesa->dev,
+			 "enroll fresh-provisioning opt-in is one window per boot; reboot or reload\n");
+		goto out;
+	}
+	WRITE_ONCE(mesa->enroll_fresh_allowed, allowed);
+	WRITE_ONCE(mesa->enroll_fresh_used, used);
+	if (on && !was_allowed)
+		dev_warn(mesa->dev,
+			 "enroll fresh-provisioning opt-in granted; one window this boot\n");
+	else if (!on && was_allowed)
+		dev_info(mesa->dev,
+			 "enroll fresh-provisioning opt-in cleared\n");
+out:
+	mutex_unlock(&mesa->lock);
+
+	return ret ? ret : count;
+}
+
 static ssize_t mesa_a9_power_write(struct file *file, const char __user *ubuf,
 				   size_t count, loff_t *ppos)
 {
@@ -4386,6 +4555,12 @@ static const struct file_operations mesa_a9_arm_fops = {
 	.owner = THIS_MODULE,
 	.open = simple_open,
 	.write = mesa_a9_arm_write,
+};
+
+static const struct file_operations mesa_a9_enroll_fresh_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.write = mesa_a9_enroll_fresh_write,
 };
 
 static const struct file_operations mesa_a9_power_fops = {
@@ -4460,6 +4635,8 @@ static void mesa_a9_debugfs_init(struct mesa_a9 *mesa)
 	debugfs_create_file("sbio", 0600, mesa->dbg, mesa, &mesa_a9_sbio_raw_fops);
 	debugfs_create_file("enroll", 0600, mesa->dbg, mesa,
 			    &mesa_a9_enroll_fops);
+	debugfs_create_file("enroll-fresh-allow", 0200, mesa->dbg, mesa,
+			    &mesa_a9_enroll_fresh_fops);
 	debugfs_create_file("match", 0200, mesa->dbg, mesa,
 			    &mesa_a9_match_fops);
 }

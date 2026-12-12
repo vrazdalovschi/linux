@@ -1052,6 +1052,28 @@ static int sep_xfer_parse(const char *src, u32 max_ep, unsigned int *ep,
 
 #define SEP_CMD_SBIO_INIT	0x73
 
+/* >>> SEP_BLOCK_CORE_BEGIN (host-testable block) */
+/*
+ * Two sbio commands are destructive by nature and never leave through the
+ * raw bring-up nodes (send, xfer, rawx): 0x2d is restoreTemplateListSU,
+ * which can reset the SEP store, and 0x3c is the counter self-test. The
+ * mesa driver's enrolment flow has its own empty-store gate and a root-only
+ * one-shot opt-in; these nodes are bring-up interfaces and stay out of that
+ * way. The cast matches sep_send_raw()'s u8 truncation: whatever lands in
+ * the word is what must be judged.
+ */
+#define SEP_SBIO_CMD_RESTORE_TEMPLATE_LIST	0x2d
+#define SEP_SBIO_CMD_COUNTER_SELFTEST		0x3c
+
+static bool sep_sbio_cmd_blocked(u32 cmd)
+{
+	u8 op = (u8)cmd;
+
+	return op == SEP_SBIO_CMD_RESTORE_TEMPLATE_LIST ||
+	       op == SEP_SBIO_CMD_COUNTER_SELFTEST;
+}
+/* <<< SEP_BLOCK_CORE_END */
+
 /* AppleSEPARTStorageService on the advertised 'arts' endpoint. */
 #define SEP_NAME_ARTS		0x61727473	/* 'arts', big-endian 4CC */
 #define SEP_NAME_XARM		0x7861726d	/* 'xarm', big-endian 4CC */
@@ -3600,6 +3622,8 @@ static ssize_t sep_dbg_send_write(struct file *file, const char __user *ubuf,
 
 	if (sscanf(buf, "%x %x %x %x %x", &ep, &tag, &op, &param, &data) != 5)
 		return -EINVAL;
+	if (sep_sbio_cmd_blocked(op))
+		return -EOPNOTSUPP;
 
 	mutex_lock(&sep->cfg_lock);
 	if (sep->xart_exclusive) {
@@ -4375,6 +4399,27 @@ static ssize_t sep_dbg_rawx_write(struct file *file, const char __user *ubuf,
 	len = count - sizeof(hdr);
 	if (hdr[0] > SEP_EP_CLIENT_MAX || (hdr[1] & 0x80) || len > 0xffff)
 		return -EINVAL;
+
+	/*
+	 * On the declared sbio endpoint the first payload byte is the SEP
+	 * command: refuse the two destructive commands there as well. An
+	 * undeclared endpoint cannot be judged here; the send and xfer
+	 * blocklists still cover the op/cmd field forms of the same words.
+	 */
+	if (len) {
+		int sbio_ep;
+		u8 cmd;
+
+		mutex_lock(&sep->lock);
+		sbio_ep = sep->sbio_ep;
+		mutex_unlock(&sep->lock);
+		if (sbio_ep >= 0 && (int)hdr[0] == sbio_ep) {
+			if (get_user(cmd, (const u8 __user *)(ubuf + sizeof(hdr))))
+				return -EFAULT;
+			if (sep_sbio_cmd_blocked(cmd))
+				return -EOPNOTSUPP;
+		}
+	}
 
 	mutex_lock(&sep->cfg_lock);
 	if (sep->raw_busy) {
@@ -5614,6 +5659,11 @@ static ssize_t sep_dbg_xfer_write(struct file *file, const char __user *ubuf,
 		kvfree(payload);
 		kfree(buf);
 		return ret;
+	}
+	if (sep_sbio_cmd_blocked(cmd)) {
+		kvfree(payload);
+		kfree(buf);
+		return -EOPNOTSUPP;
 	}
 
 	mutex_lock(&sep->cfg_lock);
