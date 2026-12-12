@@ -55,6 +55,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/seq_buf.h>
+#include <linux/seq_file.h>
 #include <linux/vmalloc.h>
 #include <linux/fs.h>
 #include <linux/iopoll.h>
@@ -1058,8 +1059,195 @@ static int sep_xfer_parse(const char *src, u32 max_ep, unsigned int *ep,
 #define SEP_ARTS_TAG		0x01		/* first XNU tag-pool entry + 1 */
 #define SEP_ARTS_OP_MANIFEST	0x06		/* Opcode::MANIFEST (3) << 1 */
 #define SEP_ARTS_OP_REPLY	0x07		/* request opcode | 1 */
+#define SEP_ARTS_OP_SAVE	0x14		/* SEP asks the AP to persist a new ART */
+#define SEP_ARTS_OP_SAVE_REPLY	0x15		/* SAVE request | reply bit */
 #define SEP_ARTS_TIMEOUT_MS	10000
 #define SEP_ARTS_DER_MIN	10
+#define SEP_ARTS_SAVE_SLOTS	4
+
+/* >>> SEP_ARTS_CORE_BEGIN
+ * Keep the unsolicited SAVE classifier and DER boundary parser host-testable.
+ * Neither helper acknowledges a request or interprets the ART contents.
+ */
+static bool sep_arts_is_save_request(u64 msg, u8 arts_ep)
+{
+	return SEP_MSG_GET_EP(msg) == arts_ep &&
+	       SEP_MSG_GET_OP(msg) == SEP_ARTS_OP_SAVE;
+}
+
+/* A failed persistence result is the only SAVE reply Linux may construct. */
+static u64 sep_arts_save_failure_reply(u64 request)
+{
+	return (request & 0xffffffff0000ffffULL) |
+	       SEP_MSG_OP(SEP_ARTS_OP_SAVE_REPLY) | SEP_MSG_PARAM(1);
+}
+
+static int sep_arts_der_length(const u8 *der, size_t capacity, size_t *length)
+{
+	size_t content = 0, header, i, octets;
+	u8 first;
+
+	*length = 0;
+	if (capacity < 2)
+		return -EMSGSIZE;
+	if (der[0] != 0x30)
+		return -EPROTO;
+
+	first = der[1];
+	if (!(first & 0x80)) {
+		header = 2;
+		content = first;
+	} else {
+		octets = first & 0x7f;
+		if (!octets || octets > 2)
+			return -EPROTO;
+		if (capacity < 2 + octets)
+			return -EMSGSIZE;
+		if ((octets == 1 && der[2] < 0x80) ||
+		    (octets == 2 && !der[2]))
+			return -EPROTO;
+		header = 2 + octets;
+		for (i = 0; i < octets; i++)
+			content = (content << 8) | der[2 + i];
+	}
+	if (content > capacity - header)
+		return -EMSGSIZE;
+	*length = header + content;
+	return 0;
+}
+
+struct sep_arts_save_record {
+	size_t raw_len;
+	size_t der_len;
+	u64 request;
+	bool valid;
+	bool exported;
+};
+
+struct sep_arts_save_state {
+	u8 *art;
+	struct sep_arts_save_record record[SEP_ARTS_SAVE_SLOTS];
+	u32 count;
+	u32 stored;
+	u32 faults;
+	bool pending;
+	bool overflow;
+	bool reply_attempted;
+	bool replied;
+	int reply_ret;
+};
+
+/*
+ * Record up to four SAVE payloads without replacing an earlier ART. More than
+ * one makes a reply unsafe, but retaining the pages preserves the newest token
+ * for recovery. This performs no cache operation and sends no reply.
+ */
+static int sep_arts_save_capture(struct sep_arts_save_state *state, u64 request,
+				 const u8 *recv, size_t recv_len,
+				 size_t art_capacity)
+{
+	struct sep_arts_save_record *record;
+	size_t length = 0;
+	int ret;
+
+	state->count++;
+	state->pending = true;
+	if (state->stored >= SEP_ARTS_SAVE_SLOTS) {
+		state->faults++;
+		state->overflow = true;
+		return -ENOSPC;
+	}
+	record = &state->record[state->stored++];
+	record->request = request;
+
+	if (!recv || !state->art || recv_len != SEP_ARTS_OOL_SIZE ||
+	    art_capacity < SEP_ARTS_SAVE_SLOTS * SEP_ARTS_OOL_SIZE) {
+		ret = -EMSGSIZE;
+		goto fault;
+	}
+	memcpy(state->art + (state->stored - 1) * SEP_ARTS_OOL_SIZE,
+	       recv, recv_len);
+	record->raw_len = recv_len;
+	ret = sep_arts_der_length(
+		state->art + (state->stored - 1) * SEP_ARTS_OOL_SIZE,
+		record->raw_len, &length);
+	if (ret)
+		goto fault;
+	if (length < SEP_ARTS_DER_MIN) {
+		ret = -EBADMSG;
+		goto fault;
+	}
+
+	record->der_len = length;
+	record->valid = true;
+	return 0;
+
+fault:
+	state->faults++;
+	return ret;
+}
+
+static bool sep_arts_save_mark_exported(struct sep_arts_save_state *state,
+					 size_t position)
+{
+	u32 i;
+
+	if (!state->stored || state->overflow ||
+	    position != state->stored * SEP_ARTS_OOL_SIZE)
+		return false;
+	for (i = 0; i < state->stored; i++) {
+		if (state->record[i].raw_len != SEP_ARTS_OOL_SIZE)
+			return false;
+	}
+	for (i = 0; i < state->stored; i++)
+		state->record[i].exported = true;
+	return true;
+}
+
+static int sep_arts_save_export_advance(struct sep_arts_save_state *state,
+					 size_t *copied, size_t before,
+					 ssize_t result, size_t after)
+{
+	if (before != *copied)
+		return -ESPIPE;
+	if (result < 0)
+		return result;
+	if (after != before + (size_t)result)
+		return -EPROTO;
+	*copied = after;
+	sep_arts_save_mark_exported(state, after);
+	return 0;
+}
+
+static int sep_arts_save_prepare_failure_reply(
+		struct sep_arts_save_state *state, u64 *reply)
+{
+	*reply = 0;
+	if (!state->pending)
+		return -ENODATA;
+	if (state->overflow || state->stored != 1)
+		return -EOVERFLOW;
+	if (!state->record[0].raw_len || !state->record[0].exported)
+		return -EPERM;
+	if (state->reply_attempted)
+		return -EALREADY;
+
+	*reply = sep_arts_save_failure_reply(state->record[0].request);
+	return 0;
+}
+
+static void sep_arts_save_mark_reply_sent(struct sep_arts_save_state *state)
+{
+	state->reply_attempted = true;
+	state->replied = true;
+}
+
+static bool sep_arts_save_blocks_timeout(const struct sep_arts_save_state *state)
+{
+	return state->pending && !state->replied;
+}
+
+/* <<< SEP_ARTS_CORE_END */
 
 enum sep_arts_result {
 	SEP_ARTS_NEVER,
@@ -1088,7 +1276,7 @@ struct sep_ep {
 	size_t recv_len;
 };
 
-/* One unsolicited non-transport word, exactly as received. */
+/* One unsolicited non-transport word and its host-side arrival context. */
 struct sep_notify {
 	u64 msg;
 	ktime_t at;
@@ -1097,6 +1285,9 @@ struct sep_notify {
 	u16 len;		/* bits 16..31, the 16-bit value/length field */
 	u8 ep;
 	u8 tag;
+	bool before_init;
+	bool init_pending;
+	bool ready;
 };
 
 /* PMGR word and, only while it says on and out of reset, SEP core registers */
@@ -1226,6 +1417,8 @@ struct sep_a9 {
 	bool gt_stale_logged;		/* under sep->lock */
 
 	int sbio_ep;			/* -1 = unset, under sep->lock */
+	bool sbio_first_select;
+	unsigned int sbio_init_attempts;
 	bool sbio_ready;		/* 0x73 acknowledged on sbio_ep */
 
 	/* passive capture of non-GT tags on sbio_ep, under sep->lock */
@@ -1234,6 +1427,8 @@ struct sep_a9 {
 	unsigned int notify_count;
 	unsigned int notify_dropped;
 	u64 notify_total;
+	u64 notify_seen[5];
+	u64 notify_consumed[5];
 
 	/* last debugfs xfer, for reading back */
 	int last_ep;
@@ -1270,6 +1465,8 @@ struct sep_a9 {
 	int arts_ret;
 	s64 arts_reply_us;
 	ktime_t arts_t0;
+	/* First unsolicited legacy ART SAVE request. Never auto-acknowledged. */
+	struct sep_arts_save_state arts_save;
 
 	/* last wrapper activation (debugfs start), under cfg_lock */
 	bool armed_once;
@@ -1508,6 +1705,12 @@ static void sep_gt_stale(struct sep_a9 *sep, u64 msg)
 		 sep_gt_word_cmd(msg), sep_gt_word_seq(msg));
 }
 
+/* Bucket zero combines all tags outside the four observed classes. */
+static u8 sep_notify_bucket(u8 tag)
+{
+	return tag <= 4 ? tag : 0;
+}
+
 /*
  * Passive capture of one unsolicited non-transport word on the selected async
  * endpoint. Recorded raw with its two service fields (bits 16..31 the 16-bit
@@ -1526,22 +1729,31 @@ static void sep_notify_push(struct sep_a9 *sep, u64 msg)
 	unsigned int slot = (sep->notify_head + sep->notify_count) %
 			    SEP_NOTIFY_ENTRIES;
 	struct sep_notify *n = &sep->notify[slot];
+	u8 tag = sep_gt_word_tag(msg);
 
 	lockdep_assert_held(&sep->lock);
+	/* Preserve the first unhandled word even when producers outrun us. */
+	sep->notify_total++;
+	sep->notify_seen[sep_notify_bucket(tag)]++;
+	if (sep->notify_count == SEP_NOTIFY_ENTRIES) {
+		sep->notify_dropped++;
+		return;
+	}
 	n->msg = msg;
 	n->at = ktime_get();
-	n->seq = ++sep->notify_total;
+	n->seq = sep->notify_total;
+	n->ready = sep->sbio_ready;
+	n->before_init = sep->sbio_first_select && !sep->sbio_init_attempts &&
+			 !sep->sbio_ready && !sep->gt_active;
+	n->init_pending = sep->gt_active && sep->gt_ep == sep->sbio_ep &&
+			  sep->gt.cmd == SEP_CMD_SBIO_INIT && !sep->gt.err &&
+			  !sep_gt_xact_closed(&sep->gt);
 	n->ep = sep_gt_word_ep(msg);
-	n->tag = sep_gt_word_tag(msg);
+	n->tag = tag;
 	n->len = (u16)((msg >> 16) & 0xffff);
 	n->data = (u32)(msg >> 32);
 
-	if (sep->notify_count < SEP_NOTIFY_ENTRIES) {
-		sep->notify_count++;
-	} else {
-		sep->notify_head = (sep->notify_head + 1) % SEP_NOTIFY_ENTRIES;
-		sep->notify_dropped++;
-	}
+	sep->notify_count++;
 }
 
 /*
@@ -1617,9 +1829,53 @@ static void sep_raw_rx(struct sep_a9 *sep, u64 msg)
 	complete(&sep->raw_done);
 }
 
-/* Record the one expected arts MANIFEST response. Called with lock held. */
+/*
+ * Capture the first legacy ART SAVE request without replying. An ART SAVE is
+ * a security boundary: until userspace has copied the new token off-device and
+ * a durable NVRAM writer exists, claiming success could invalidate iPadOS's
+ * old token. Keeping the first raw OOL page lets recovery tooling preserve the
+ * only copy while the pending flag stops all later AP->SEP traffic.
+ * Called with sep->lock held; the buffer is preallocated at probe.
+ */
+static void sep_arts_save_rx(struct sep_a9 *sep, u64 msg)
+{
+	struct sep_ep *e = &sep->eps[sep->arts_ep];
+	const u8 *recv = NULL;
+	size_t recv_len = 0;
+
+	lockdep_assert_held(&sep->lock);
+	if (e->published && e->recv && e->recv_len == SEP_ARTS_OOL_SIZE) {
+		dcache_inval_poc((unsigned long)e->recv,
+				 (unsigned long)e->recv + e->recv_len);
+		recv = e->recv;
+		recv_len = e->recv_len;
+	}
+	if (sep_arts_save_capture(&sep->arts_save, msg, recv,
+			      recv_len,
+			      SEP_ARTS_SAVE_SLOTS * SEP_ARTS_OOL_SIZE))
+		dev_crit(sep->dev,
+			 "arts: SAVE request capture fault; stored=%u requests=%u, no reply sent\n",
+			 sep->arts_save.stored, sep->arts_save.count);
+	else if (sep->arts_save.count > 1)
+		dev_crit(sep->dev,
+			 "arts: additional SAVE request captured; stored=%u, no reply permitted\n",
+			 sep->arts_save.stored);
+	else
+		dev_crit(sep->dev,
+			 "arts: SAVE request captured (raw=%zu DER=%s/%zu); no reply sent, all later SEP traffic blocked\n",
+			 sep->arts_save.record[0].raw_len,
+			 sep->arts_save.record[0].valid ? "valid" : "invalid",
+			 sep->arts_save.record[0].der_len);
+}
+
+/* Record the one expected arts MANIFEST response or an ART SAVE request. */
 static void sep_arts_rx(struct sep_a9 *sep, u64 msg)
 {
+	if (sep->arts_ep >= 0 &&
+	    sep_arts_is_save_request(msg, sep->arts_ep)) {
+		sep_arts_save_rx(sep, msg);
+		return;
+	}
 	if (!sep->arts_waiting || SEP_MSG_GET_EP(msg) != sep->arts_ep ||
 	    SEP_MSG_GET_TAG(msg) != SEP_ARTS_TAG ||
 	    SEP_MSG_GET_OP(msg) != SEP_ARTS_OP_REPLY)
@@ -2016,13 +2272,25 @@ enum sep_tx_mode { SEP_TX_NORMAL, SEP_TX_BOOT_SPLIT, SEP_TX_BOOT_WAKE };
 static noinline int sep_post_word(struct sep_a9 *sep, u64 msg,
 				  enum sep_tx_mode mode)
 {
+	bool state_locked = false;
 	u32 sts;
 	int ret;
 
 	if (mode == SEP_TX_NORMAL && !sep->running)
 		return -ENXIO;
+	if (mode == SEP_TX_NORMAL && READ_ONCE(sep->arts_save.pending))
+		return -ESHUTDOWN;
 
 	mutex_lock(&sep->tx_lock);
+	if (mode == SEP_TX_NORMAL) {
+		mutex_lock(&sep->lock);
+		if (sep->arts_save.pending) {
+			mutex_unlock(&sep->lock);
+			mutex_unlock(&sep->tx_lock);
+			return -ESHUTDOWN;
+		}
+		state_locked = true;
+	}
 	if (mode != SEP_TX_NORMAL) {
 		/* Pongo sep_msg64_cmd rechecks EMPTY at the store. Boot
 		 * handshake words only require room (mailbox_write_split32).
@@ -2051,6 +2319,8 @@ static noinline int sep_post_word(struct sep_a9 *sep, u64 msg,
 		mb();
 		sep->tx_count++;
 	}
+	if (state_locked)
+		mutex_unlock(&sep->lock);
 	mutex_unlock(&sep->tx_lock);
 
 	return ret ? -EBUSY : 0;
@@ -2132,7 +2402,8 @@ static int sep_xart_commit_response(struct sep_a9 *sep, u64 response,
 	}
 
 	mutex_lock(&sep->lock);
-	if (!sep_xart_generation_live(sep->xart_generation, generation,
+	if (sep->arts_save.pending ||
+	    !sep_xart_generation_live(sep->xart_generation, generation,
 				      sep->xart_enabled, sep->xart_stopped,
 				      sep->xart_pending) ||
 	    sep->xart_pending_generation != generation) {
@@ -2556,12 +2827,31 @@ static int sep_gt_send_credit(struct sep_a9 *sep)
  * deadline. A 2 ms slice with one drain per slice keeps a multi-chunk transfer
  * from depending on the poll cadence; the deadline still ends it.
  */
-static int sep_gt_wait(struct sep_a9 *sep, ktime_t deadline)
+static int sep_gt_wait(struct sep_a9 *sep, ktime_t *deadline)
 {
+	bool paused = false;
+
 	for (;;) {
-		s64 left_ms = ktime_ms_delta(deadline, ktime_get());
+		bool save_wait;
+		s64 left_ms;
 		unsigned long slice;
 
+		mutex_lock(&sep->lock);
+		save_wait = sep_arts_save_blocks_timeout(&sep->arts_save);
+		mutex_unlock(&sep->lock);
+		if (save_wait) {
+			paused = true;
+			slice = msecs_to_jiffies(2);
+			if (wait_for_completion_timeout(&sep->gt_ev, slice))
+				return 0;
+			sep_drain(sep);
+			continue;
+		}
+		if (paused) {
+			*deadline = ktime_add_ms(ktime_get(), SEP_GT_TIMEOUT_MS);
+			paused = false;
+		}
+		left_ms = ktime_ms_delta(*deadline, ktime_get());
 		if (left_ms <= 0)
 			return -ETIMEDOUT;
 		slice = msecs_to_jiffies(left_ms < 2 ? 1 : 2);
@@ -2669,6 +2959,8 @@ static int sep_gt_transfer(struct sep_a9 *sep, u8 ep, u8 cmd,
 	mutex_lock(&sep->lock);
 	reinit_completion(&sep->gt_ev);
 	sep->gt_ep = ep;
+	if (ep == sep->sbio_ep && cmd == SEP_CMD_SBIO_INIT)
+		sep->sbio_init_attempts++;
 	sep->gt_active = true;
 	mutex_unlock(&sep->lock);
 
@@ -2684,7 +2976,7 @@ static int sep_gt_transfer(struct sep_a9 *sep, u8 ep, u8 cmd,
 	for (;;) {
 		bool stop, credit, more;
 
-		ret = sep_gt_wait(sep, deadline);
+		ret = sep_gt_wait(sep, &deadline);
 		if (ret)
 			break;
 
@@ -2823,16 +3115,16 @@ out:
 }
 EXPORT_SYMBOL_GPL(apple_sep_a9_sbio_transfer);
 
-int apple_sep_a9_sbio_next_notification(
-	struct apple_sep_a9_notification *notification)
+static int sep_sbio_notifications(struct apple_sep_a9_notification *notification,
+				  u32 accepted_tags)
 {
 	struct sep_a9 *sep = READ_ONCE(sep_a9_instance);
 	struct sep_notify *queued;
+	unsigned int i, count;
 	int ret = 0;
 
-	if (!notification)
-		return -EINVAL;
-	memset(notification, 0, sizeof(*notification));
+	if (notification)
+		memset(notification, 0, sizeof(*notification));
 	if (!sep)
 		return -ENODEV;
 	if (READ_ONCE(sep->xart_exclusive))
@@ -2847,6 +3139,42 @@ int apple_sep_a9_sbio_next_notification(
 		ret = -EHOSTDOWN;
 		goto out;
 	}
+	if (sep->notify_dropped) {
+		ret = -EOVERFLOW;
+		goto out;
+	}
+	/*
+	 * A readiness query checks the entire pending queue without popping
+	 * it. A consumer checks only the word it is about to remove, under
+	 * the same lock. New events may arrive after a successful query.
+	 */
+	count = notification && sep->notify_count ? 1 : sep->notify_count;
+	for (i = 0; i < count; i++) {
+		unsigned int slot = (sep->notify_head + i) % SEP_NOTIFY_ENTRIES;
+		const struct sep_notify *event = &sep->notify[slot];
+		u8 tag = event->tag;
+
+		/*
+		 * Aurora names tag 4 DEVICE_LIST. The first empty notice may
+		 * reach the receive poll or pre-transfer drain before gt_active.
+		 * Accept that ordering only after the first init succeeded on
+		 * the same selection. Never carry it over a retry or reselect.
+		 */
+		if (tag == APPLE_SEP_A9_NOTIFY_DEVICE_LIST &&
+		    (event->seq != 1 || event->ready || event->len || event->data ||
+		     event->ep != sep->sbio_ep || !sep->sbio_first_select ||
+		     sep->sbio_init_attempts != 1 ||
+		     (!event->before_init && !event->init_pending))) {
+			ret = -EPROTO;
+			goto out;
+		}
+		if (tag >= 32 || !(accepted_tags & BIT(tag))) {
+			ret = -EPROTO;
+			goto out;
+		}
+	}
+	if (!notification)
+		goto out;
 	if (!sep->notify_count) {
 		ret = -EAGAIN;
 		goto out;
@@ -2857,12 +3185,27 @@ int apple_sep_a9_sbio_next_notification(
 	notification->data = queued->data;
 	notification->value = queued->len;
 	notification->tag = queued->tag;
+	sep->notify_consumed[sep_notify_bucket(queued->tag)]++;
 	memset(queued, 0, sizeof(*queued));
 	sep->notify_head = (sep->notify_head + 1) % SEP_NOTIFY_ENTRIES;
 	sep->notify_count--;
 out:
 	mutex_unlock(&sep->lock);
 	return ret;
+}
+
+int apple_sep_a9_sbio_check_notifications(u32 accepted_tags)
+{
+	return sep_sbio_notifications(NULL, accepted_tags);
+}
+EXPORT_SYMBOL_GPL(apple_sep_a9_sbio_check_notifications);
+
+int apple_sep_a9_sbio_next_notification(
+	struct apple_sep_a9_notification *notification, u32 accepted_tags)
+{
+	if (!notification)
+		return -EINVAL;
+	return sep_sbio_notifications(notification, accepted_tags);
 }
 EXPORT_SYMBOL_GPL(apple_sep_a9_sbio_next_notification);
 
@@ -3715,6 +4058,204 @@ static const struct file_operations sep_dbg_arts_start_fops = {
 	.write = sep_dbg_arts_start_write,
 };
 
+static ssize_t sep_dbg_arts_save_status_read(struct file *file,
+					     char __user *ubuf, size_t count,
+					     loff_t *ppos)
+{
+	struct sep_a9 *sep = file->private_data;
+	struct sep_arts_save_record *record;
+	char buf[320];
+	int len;
+
+	mutex_lock(&sep->lock);
+	record = sep->arts_save.stored ?
+		 &sep->arts_save.record[sep->arts_save.stored - 1] : NULL;
+	len = scnprintf(buf, sizeof(buf),
+			"pending=%u stored=%u overflow=%u last_valid=%u last_exported=%u last_raw_len=%zu last_der_len=%zu requests=%u faults=%u last_tag=%#x last_data=%#x reply_attempted=%u reply_sent=%u reply_result=1 reply_ret=%d\n",
+			sep->arts_save.pending, sep->arts_save.stored,
+			sep->arts_save.overflow, record ? record->valid : 0,
+			record ? record->exported : 0,
+			record ? record->raw_len : 0,
+			record ? record->der_len : 0, sep->arts_save.count,
+			sep->arts_save.faults,
+			record ? SEP_MSG_GET_TAG(record->request) : 0,
+			record ? SEP_MSG_GET_DATA(record->request) : 0,
+			sep->arts_save.reply_attempted,
+			sep->arts_save.replied, sep->arts_save.reply_ret);
+	mutex_unlock(&sep->lock);
+	return simple_read_from_buffer(ubuf, count, ppos, buf, len);
+}
+
+static const struct file_operations sep_dbg_arts_save_status_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.read = sep_dbg_arts_save_status_read,
+};
+
+struct sep_arts_save_file {
+	struct sep_a9 *sep;
+	size_t copied;
+};
+
+static int sep_dbg_arts_save_open(struct inode *inode, struct file *file)
+{
+	struct sep_arts_save_file *export;
+
+	export = kzalloc(sizeof(*export), GFP_KERNEL);
+	if (!export)
+		return -ENOMEM;
+	export->sep = inode->i_private;
+	file->private_data = export;
+	return nonseekable_open(inode, file);
+}
+
+static int sep_dbg_arts_save_release(struct inode *inode, struct file *file)
+{
+	kfree_sensitive(file->private_data);
+	return 0;
+}
+
+/* Root-only binary export of all captured raw ART pages. Reading never replies. */
+static ssize_t sep_dbg_arts_save_read(struct file *file, char __user *ubuf,
+				      size_t count, loff_t *ppos)
+{
+	struct sep_arts_save_file *export = file->private_data;
+	struct sep_a9 *sep = export->sep;
+	size_t before;
+	ssize_t ret;
+	u8 *copy;
+	size_t length;
+
+	mutex_lock(&sep->lock);
+	if (!sep->arts_save.pending) {
+		ret = -ENODATA;
+		goto out_unlock;
+	}
+	if (!sep->arts_save.stored) {
+		ret = -ENODATA;
+		goto out_unlock;
+	}
+	if (*ppos != export->copied) {
+		ret = -ESPIPE;
+		goto out_unlock;
+	}
+	length = sep->arts_save.stored * SEP_ARTS_OOL_SIZE;
+	copy = kmemdup(sep->arts_save.art, length, GFP_KERNEL);
+	mutex_unlock(&sep->lock);
+	if (!copy)
+		return -ENOMEM;
+	before = *ppos;
+	ret = simple_read_from_buffer(ubuf, count, ppos, copy, length);
+	kfree_sensitive(copy);
+	mutex_lock(&sep->lock);
+	sep_arts_save_export_advance(&sep->arts_save, &export->copied,
+				     before, ret, *ppos);
+	mutex_unlock(&sep->lock);
+	return ret;
+
+out_unlock:
+	mutex_unlock(&sep->lock);
+	return ret;
+}
+
+static const struct file_operations sep_dbg_arts_save_fops = {
+	.owner = THIS_MODULE,
+	.open = sep_dbg_arts_save_open,
+	.release = sep_dbg_arts_save_release,
+	.read = sep_dbg_arts_save_read,
+	.llseek = noop_llseek,
+};
+
+/*
+ * Explicitly tell sepOS that Linux did not persist the captured ART. This is
+ * deliberately separate from reading it: userspace must first copy the whole
+ * DER off-device. A successful persistence reply (result 0) is not exposed.
+ * Once the word is posted the attempt is one-shot even if it does not drain;
+ * a full FIFO before the store remains retryable. The pending gate remains set
+ * for the rest of the boot.
+ */
+static int sep_arts_save_reject(struct sep_a9 *sep)
+{
+	u64 reply = 0;
+	u32 sts;
+	int ret;
+
+	if (!sep->running)
+		return -ENXIO;
+
+	mutex_lock(&sep->tx_lock);
+	mutex_lock(&sep->lock);
+	ret = sep_arts_save_prepare_failure_reply(&sep->arts_save, &reply);
+	if (ret)
+		goto out_unlock_both;
+	mutex_unlock(&sep->lock);
+
+	ret = readl_poll_timeout(sep->mbox + SEP_MBOX_SND_STS, sts,
+				 !(sts & SEP_MBOX_STS_FULL), 100,
+				 SEP_TX_TIMEOUT_US);
+	if (ret) {
+		sep->tx_busy++;
+		ret = -EBUSY;
+		goto out_unlock_tx;
+	}
+
+	mutex_lock(&sep->lock);
+	ret = sep_arts_save_prepare_failure_reply(&sep->arts_save, &reply);
+	if (ret) {
+		mutex_unlock(&sep->lock);
+		goto out_unlock_tx;
+	}
+	sep_arts_save_mark_reply_sent(&sep->arts_save);
+	writeq(reply, sep->mbox + SEP_MBOX_SND);
+	mb();
+	sep->tx_count++;
+	mutex_unlock(&sep->lock);
+	ret = readl_poll_timeout(sep->mbox + SEP_MBOX_SND_STS, sts,
+				 sts & SEP_MBOX_STS_EMPTY, 100,
+				 SEP_DRAIN_TIMEOUT_US);
+	mutex_unlock(&sep->tx_lock);
+	mutex_lock(&sep->lock);
+	sep->arts_save.reply_ret = ret;
+	mutex_unlock(&sep->lock);
+	memzero_explicit(&reply, sizeof(reply));
+	return ret;
+
+out_unlock_both:
+	mutex_unlock(&sep->lock);
+out_unlock_tx:
+	mutex_unlock(&sep->tx_lock);
+	mutex_lock(&sep->lock);
+	if (sep->arts_save.pending && ret != -EALREADY)
+		sep->arts_save.reply_ret = ret;
+	mutex_unlock(&sep->lock);
+	memzero_explicit(&reply, sizeof(reply));
+	return ret;
+}
+
+static ssize_t sep_dbg_arts_save_reject_write(struct file *file,
+					       const char __user *ubuf,
+					       size_t count, loff_t *ppos)
+{
+	struct sep_a9 *sep = file->private_data;
+	char buf[16];
+	int ret;
+
+	if (!count || count >= sizeof(buf) || copy_from_user(buf, ubuf, count))
+		return -EINVAL;
+	buf[count] = '\0';
+	if (strcmp(strim(buf), "reject"))
+		return -EINVAL;
+
+	ret = sep_arts_save_reject(sep);
+	return ret ? ret : count;
+}
+
+static const struct file_operations sep_dbg_arts_save_reject_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.write = sep_dbg_arts_save_reject_write,
+};
+
 /*
  * Raw OOL exchange for endpoints that do not use the GenericTransfer header
  * (AppleSEPKeyStore on 'sks'): binary write of
@@ -3728,6 +4269,39 @@ static const struct file_operations sep_dbg_arts_start_fops = {
  * param byte of the reply message.
  */
 #define SEP_RAW_TIMEOUT_MS	20000
+
+static int sep_raw_wait(struct sep_a9 *sep)
+{
+	ktime_t deadline = ktime_add_ms(ktime_get(), SEP_RAW_TIMEOUT_MS);
+	bool paused = false;
+
+	for (;;) {
+		bool save_wait;
+		s64 left_ms;
+		unsigned long slice;
+
+		if (try_wait_for_completion(&sep->raw_done))
+			return 0;
+		mutex_lock(&sep->lock);
+		save_wait = sep_arts_save_blocks_timeout(&sep->arts_save);
+		mutex_unlock(&sep->lock);
+		if (save_wait) {
+			paused = true;
+			slice = msecs_to_jiffies(50);
+		} else {
+			if (paused) {
+				deadline = ktime_add_ms(ktime_get(), SEP_RAW_TIMEOUT_MS);
+				paused = false;
+			}
+			left_ms = ktime_ms_delta(deadline, ktime_get());
+			if (left_ms <= 0)
+				return -ETIMEDOUT;
+			slice = msecs_to_jiffies(min_t(s64, left_ms, 50));
+		}
+		if (wait_for_completion_timeout(&sep->raw_done, max(1UL, slice)))
+			return 0;
+	}
+}
 
 static ssize_t sep_dbg_rawx_write(struct file *file, const char __user *ubuf,
 				  size_t count, loff_t *ppos)
@@ -3798,9 +4372,7 @@ static ssize_t sep_dbg_rawx_write(struct file *file, const char __user *ubuf,
 		 * that responder takes cfg_lock: do not hold it while waiting.
 		 */
 		mutex_unlock(&sep->cfg_lock);
-		if (!wait_for_completion_timeout(&sep->raw_done,
-					msecs_to_jiffies(SEP_RAW_TIMEOUT_MS)))
-			ret = -ETIMEDOUT;
+		ret = sep_raw_wait(sep);
 		mutex_lock(&sep->cfg_lock);
 	}
 	mutex_lock(&sep->lock);
@@ -4404,11 +4976,48 @@ static const struct file_operations sep_bio_fops = {
 	.llseek = noop_llseek,
 };
 
+/* Allow desktop discovery without claiming the exclusive biometric device. */
+static void sep_bio_read_info(struct sep_bio_info *info)
+{
+	mutex_lock(&sep_bio_lock);
+	if (bio_online && bio_ops)
+		bio_ops->info(bio_priv, info);
+	mutex_unlock(&sep_bio_lock);
+}
+
+static ssize_t sensor_present_show(struct device *dev, struct device_attribute *attr,
+				   char *buf)
+{
+	struct sep_bio_info info = {};
+
+	sep_bio_read_info(&info);
+	return sysfs_emit(buf, "%u\n", info.sensor_present);
+}
+static DEVICE_ATTR_RO(sensor_present);
+
+static ssize_t enroll_capacity_show(struct device *dev, struct device_attribute *attr,
+				    char *buf)
+{
+	struct sep_bio_info info = {};
+
+	sep_bio_read_info(&info);
+	return sysfs_emit(buf, "%u\n", info.capacity);
+}
+static DEVICE_ATTR_RO(enroll_capacity);
+
+static struct attribute *sep_bio_attrs[] = {
+	&dev_attr_sensor_present.attr,
+	&dev_attr_enroll_capacity.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(sep_bio);
+
 static struct miscdevice sep_bio_dev = {
 	.minor = MISC_DYNAMIC_MINOR,
 	.name = "sep-bio",
 	.mode = 0600,
 	.fops = &sep_bio_fops,
+	.groups = sep_bio_groups,
 };
 
 
@@ -4615,6 +5224,11 @@ static ssize_t sep_dbg_start_write(struct file *file, const char __user *ubuf,
 		}
 	} else if (!on && sep->running) {
 		mutex_lock(&sep->lock);
+		if (sep->arts_save.pending) {
+			mutex_unlock(&sep->lock);
+			ret = -EBUSY;
+			goto out;
+		}
 		if (sep->xart_enabled)
 			sep_xart_stop_locked(sep);
 		else if (sep->xart_exclusive) {
@@ -5110,6 +5724,7 @@ static ssize_t sep_dbg_sbio_write(struct file *file, const char __user *ubuf,
 	ok = sep_ep_complete(&sep->eps[ep]) &&
 	     sep->eps[ep].name == 0x7362696f;	/* 'sbio' */
 	if (ok) {
+		sep->sbio_first_select = sep->sbio_ep < 0;
 		sep->sbio_ep = ep;
 		sep->sbio_ready = false;
 	}
@@ -5126,6 +5741,58 @@ static const struct file_operations sep_dbg_sbio_fops = {
 	.open = simple_open,
 	.write = sep_dbg_sbio_write,
 };
+
+/*
+ * Observe the queue before a biometric client consumes it. Report only
+ * host-side ordering, never the event payload or an inferred service state.
+ */
+static int sep_notify_summary_show(struct seq_file *s, void *unused)
+{
+	struct sep_a9 *sep = s->private;
+	const char *phase = "none";
+	int tag = -1;
+
+	mutex_lock(&sep->lock);
+	if (sep->notify_count) {
+		const struct sep_notify *head = &sep->notify[sep->notify_head];
+
+		tag = head->tag;
+		if (head->init_pending)
+			phase = "init_pending";
+		else if (head->before_init)
+			phase = "before_init";
+		else
+			phase = head->ready ? "ready" : "before_ready";
+	}
+	seq_printf(s, "notify_queued=%u notify_total=%llu notify_dropped=%u head_tag=%d head_phase=%s\n",
+		   sep->notify_count, sep->notify_total, sep->notify_dropped,
+		   tag, phase);
+	mutex_unlock(&sep->lock);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(sep_notify_summary);
+
+/*
+ * Lifetime totals include arrivals dropped on overflow. Consumed means
+ * dequeued by the host, independent of subsequent client processing.
+ */
+static int sep_notify_counts_show(struct seq_file *s, void *unused)
+{
+	struct sep_a9 *sep = s->private;
+	const u64 *seen = sep->notify_seen;
+	const u64 *consumed = sep->notify_consumed;
+
+	mutex_lock(&sep->lock);
+	seq_printf(s, "tag1_seen=%llu tag1_consumed=%llu tag2_seen=%llu tag2_consumed=%llu "
+		   "tag3_seen=%llu tag3_consumed=%llu tag4_seen=%llu tag4_consumed=%llu "
+		   "other_seen=%llu other_consumed=%llu queued=%u dropped=%u\n",
+		   seen[1], consumed[1], seen[2], consumed[2],
+		   seen[3], consumed[3], seen[4], consumed[4],
+		   seen[0], consumed[0], sep->notify_count, sep->notify_dropped);
+	mutex_unlock(&sep->lock);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(sep_notify_counts);
 
 /*
  * cat notify: the last SEP_NOTIFY_ENTRIES words that arrived on the selected
@@ -5952,10 +6619,20 @@ static void sep_debugfs_init(struct sep_a9 *sep)
 			    &sep_dbg_xart_store_fops);
 	debugfs_create_file("arts-start", 0600, sep->dbg, sep,
 			    &sep_dbg_arts_start_fops);
+	debugfs_create_file("arts-save-status", 0400, sep->dbg, sep,
+			    &sep_dbg_arts_save_status_fops);
+	debugfs_create_file("arts-save", 0400, sep->dbg, sep,
+			    &sep_dbg_arts_save_fops);
+	debugfs_create_file("arts-save-reject", 0200, sep->dbg, sep,
+			    &sep_dbg_arts_save_reject_fops);
 	debugfs_create_file("start", 0200, sep->dbg, sep, &sep_dbg_start_fops);
 	debugfs_create_file("fifo", 0444, sep->dbg, sep, &sep_dbg_fifo_fops);
 	debugfs_create_file("xfer", 0600, sep->dbg, sep, &sep_dbg_xfer_fops);
 	debugfs_create_file("sbio", 0200, sep->dbg, sep, &sep_dbg_sbio_fops);
+	debugfs_create_file("notify_summary", 0400, sep->dbg, sep,
+			    &sep_notify_summary_fops);
+	debugfs_create_file("notify_counts", 0400, sep->dbg, sep,
+			    &sep_notify_counts_fops);
 	debugfs_create_file("notify", 0444, sep->dbg, sep, &sep_dbg_notify_fops);
 	debugfs_create_file("wake-test", 0600, sep->dbg, sep, &sep_dbg_wake_fops);
 }
@@ -5979,8 +6656,11 @@ static int sep_probe(struct platform_device *pdev)
 					    GFP_KERNEL);
 	sep->xart_record[1] = devm_kzalloc(&pdev->dev, SEP_XART_MAX_PAYLOAD,
 					    GFP_KERNEL);
+	sep->arts_save.art = devm_kzalloc(&pdev->dev,
+					  SEP_ARTS_SAVE_SLOTS * SEP_ARTS_OOL_SIZE,
+					  GFP_KERNEL);
 	if (!sep->xart_request_data || !sep->xart_record[0] ||
-	    !sep->xart_record[1])
+	    !sep->xart_record[1] || !sep->arts_save.art)
 		return -ENOMEM;
 
 	sep->dev = &pdev->dev;
@@ -6109,6 +6789,8 @@ static void sep_remove(struct platform_device *pdev)
 	memzero_explicit(sep->xart_request_data, SEP_XART_MAX_PAYLOAD);
 	memzero_explicit(sep->xart_record[0], SEP_XART_MAX_PAYLOAD);
 	memzero_explicit(sep->xart_record[1], SEP_XART_MAX_PAYLOAD);
+	memzero_explicit(sep->arts_save.art,
+			 SEP_ARTS_SAVE_SLOTS * SEP_ARTS_OOL_SIZE);
 	sep_a9_instance = NULL;
 	writel(SEP_MBOX_INT_ENABLE, sep->mbox + SEP_MBOX_DIS_INT);
 	/* Published OOL buffers stay allocated: the SEP may still use them. */
@@ -6129,6 +6811,7 @@ static struct platform_driver sep_driver = {
 	.driver = {
 		.name = "sep-a9",
 		.of_match_table = sep_of_match,
+		.suppress_bind_attrs = true,
 	},
 };
 

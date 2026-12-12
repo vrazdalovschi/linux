@@ -1,0 +1,20 @@
+What:		/sys/class/misc/sep-bio/sensor_present
+Date:		December 2026
+Contact:	linux-arm-kernel@lists.infradead.org
+Description:
+		Read-only. Returns 1 when the attached biometric engine reports
+		a prepared, powered sensor and a ready service with no lost or
+		unsupported pending event, or 0 otherwise. Reading this file does
+		not consume events, claim the device or start a scan.
+		This mirrors sensor_present in SEP_BIO_GET_INFO. It does not
+		indicate that enrolment is supported or that a finger is enrolled.
+
+What:		/sys/class/misc/sep-bio/enroll_capacity
+Date:		December 2026
+Contact:	linux-arm-kernel@lists.infradead.org
+Description:
+		Read-only. Maximum number of identities in the current biometric
+		context, in decimal, or 0 when unavailable, including when a required
+		store has not been restored. Mirrors capacity in
+		SEP_BIO_GET_INFO. This is an upper bound. It does not expose the
+		number of enrolled identities or guarantee room for another one.
