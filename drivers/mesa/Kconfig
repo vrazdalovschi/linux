@@ -6,6 +6,7 @@ config APPLE_MESA_A9
 	depends on SPI
 	depends on REGULATOR
 	depends on APPLE_SEP_A9
+	select FW_LOADER
 	depends on ARCH_APPLE || COMPILE_TEST
 	help
 	  Power sequencing, volatile patch upload, frame capture and an in-kernel
@@ -14,7 +15,8 @@ config APPLE_MESA_A9
 
 	  Probe is deliberately inert. The driver cannot provision the sensor,
 	  write sensor NVM or store keys. It is enabled only by the
-	  mesa_a9.enable=1 kernel parameter, and every sensor operation is an
-	  explicit debugfs write gated by CAP_SYS_RAWIO.
+	  mesa_a9.enable=1 kernel parameter. Calibrated startup on Navajo
+	  sensors uses prepare_sensor on the SPI device. Both startup and
+	  individual debugfs controls require CAP_SYS_RAWIO.
 
 	  Say Y here for Apple A9 iPads.
