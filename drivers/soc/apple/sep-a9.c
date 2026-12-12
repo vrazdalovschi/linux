@@ -1134,6 +1134,7 @@ struct sep_arts_save_state {
 	bool overflow;
 	bool reply_attempted;
 	bool replied;
+	bool aborted;
 	int reply_ret;
 };
 
@@ -1240,6 +1241,25 @@ static void sep_arts_save_mark_reply_sent(struct sep_arts_save_state *state)
 {
 	state->reply_attempted = true;
 	state->replied = true;
+}
+
+/*
+ * Terminal local disposition for a pending SAVE that can never receive the
+ * operator's reject reply: overflow, more than one retained request, or a
+ * retained record without its receive page all make prepare_failure_reply
+ * fail forever. Abort sends nothing, keeps every captured byte and leaves
+ * the traffic gate set; it only releases the waiters, which fail locally
+ * with -ECANCELED instead of pausing their transfer deadline forever.
+ */
+static int sep_arts_save_abort(struct sep_arts_save_state *state)
+{
+	if (!state->pending)
+		return -ENODATA;
+	if (state->replied)
+		return -EALREADY;
+	state->aborted = true;
+	state->replied = true;
+	return 0;
 }
 
 static bool sep_arts_save_blocks_timeout(const struct sep_arts_save_state *state)
@@ -2748,9 +2768,10 @@ err_free:
  * cfg_lock is the mailbox-wide GenericTransfer mutex: every transfer entry point
  * holds it for the whole transaction, which is what makes "exactly one
  * transaction per mailbox" true (I1), and gt_active re-checks that invariant
- * from the RX side. The xART commit helper is the sole tx_lock -> sep->lock
- * nesting: FIFO polling finishes before sep->lock and the nested critical
- * section contains only the state recheck and one MMIO store. No path takes
+ * from the RX side. The xART commit helper and the ART SAVE reject post are
+ * the two tx_lock -> sep->lock nestings: FIFO polling finishes before
+ * sep->lock and the nested critical section contains only the state recheck
+ * and one MMIO store. The ART SAVE abort takes sep->lock alone. No path takes
  * cfg_lock while holding either. RX takes sep->lock only: it never sleeps,
  * never allocates, never writes the mailbox, and the only thing it signals is
  * gt_ev.
@@ -2832,13 +2853,16 @@ static int sep_gt_wait(struct sep_a9 *sep, ktime_t *deadline)
 	bool paused = false;
 
 	for (;;) {
-		bool save_wait;
+		bool save_wait, aborted;
 		s64 left_ms;
 		unsigned long slice;
 
 		mutex_lock(&sep->lock);
 		save_wait = sep_arts_save_blocks_timeout(&sep->arts_save);
+		aborted = sep->arts_save.aborted;
 		mutex_unlock(&sep->lock);
+		if (aborted)
+			return -ECANCELED;
 		if (save_wait) {
 			paused = true;
 			slice = msecs_to_jiffies(2);
@@ -2848,6 +2872,7 @@ static int sep_gt_wait(struct sep_a9 *sep, ktime_t *deadline)
 			continue;
 		}
 		if (paused) {
+			/* Disposition time is outside the transaction budget. */
 			*deadline = ktime_add_ms(ktime_get(), SEP_GT_TIMEOUT_MS);
 			paused = false;
 		}
@@ -2876,8 +2901,9 @@ static int sep_gt_wait(struct sep_a9 *sep, ktime_t *deadline)
  * One absolute deadline and no retries. Sequence is checked only for defensive
  * intra-reply progression; it is not a transaction correlation token. On the
  * wire a late word of an abandoned transaction is indistinguishable from one
- * of the next, which is why the gate and quarantine exist. Called with
- * cfg_lock held.
+ * of the next, which is why the gate and quarantine exist. A terminal ART
+ * SAVE abort (sep_arts_save_abort) ends a paused transaction with
+ * -ECANCELED. Called with cfg_lock held.
  *
  * Failure classes, and why they are not one class:
  *
@@ -3129,10 +3155,16 @@ static int sep_sbio_notifications(struct apple_sep_a9_notification *notification
 		return -ENODEV;
 	if (READ_ONCE(sep->xart_exclusive))
 		return -EBUSY;
+	if (READ_ONCE(sep->arts_save.pending))
+		return -ESHUTDOWN;
 
 	mutex_lock(&sep->lock);
 	if (sep->xart_exclusive) {
 		ret = -EBUSY;
+		goto out;
+	}
+	if (sep->arts_save.pending) {
+		ret = -ESHUTDOWN;
 		goto out;
 	}
 	if (!sep->sbio_ready || sep->sbio_ep < 0) {
@@ -4071,7 +4103,7 @@ static ssize_t sep_dbg_arts_save_status_read(struct file *file,
 	record = sep->arts_save.stored ?
 		 &sep->arts_save.record[sep->arts_save.stored - 1] : NULL;
 	len = scnprintf(buf, sizeof(buf),
-			"pending=%u stored=%u overflow=%u last_valid=%u last_exported=%u last_raw_len=%zu last_der_len=%zu requests=%u faults=%u last_tag=%#x last_data=%#x reply_attempted=%u reply_sent=%u reply_result=1 reply_ret=%d\n",
+			"pending=%u stored=%u overflow=%u last_valid=%u last_exported=%u last_raw_len=%zu last_der_len=%zu requests=%u faults=%u last_tag=%#x last_data=%#x reply_attempted=%u reply_sent=%u aborted=%u reply_result=1 reply_ret=%d\n",
 			sep->arts_save.pending, sep->arts_save.stored,
 			sep->arts_save.overflow, record ? record->valid : 0,
 			record ? record->exported : 0,
@@ -4081,7 +4113,8 @@ static ssize_t sep_dbg_arts_save_status_read(struct file *file,
 			record ? SEP_MSG_GET_TAG(record->request) : 0,
 			record ? SEP_MSG_GET_DATA(record->request) : 0,
 			sep->arts_save.reply_attempted,
-			sep->arts_save.replied, sep->arts_save.reply_ret);
+			sep->arts_save.replied, sep->arts_save.aborted,
+			sep->arts_save.reply_ret);
 	mutex_unlock(&sep->lock);
 	return simple_read_from_buffer(ubuf, count, ppos, buf, len);
 }
@@ -4171,8 +4204,10 @@ static const struct file_operations sep_dbg_arts_save_fops = {
  * deliberately separate from reading it: userspace must first copy the whole
  * DER off-device. A successful persistence reply (result 0) is not exposed.
  * Once the word is posted the attempt is one-shot even if it does not drain;
- * a full FIFO before the store remains retryable. The pending gate remains set
- * for the rest of the boot.
+ * a full FIFO before the store remains retryable. When no reply can ever be
+ * constructed, "abort" is the terminal local disposition: it sends nothing,
+ * keeps the captured bytes and fails the paused waiters with -ECANCELED.
+ * Either disposition leaves the pending gate set for the rest of the boot.
  */
 static int sep_arts_save_reject(struct sep_a9 *sep)
 {
@@ -4232,6 +4267,16 @@ out_unlock_tx:
 	return ret;
 }
 
+static int sep_arts_save_abort_locked(struct sep_a9 *sep)
+{
+	int ret;
+
+	mutex_lock(&sep->lock);
+	ret = sep_arts_save_abort(&sep->arts_save);
+	mutex_unlock(&sep->lock);
+	return ret;
+}
+
 static ssize_t sep_dbg_arts_save_reject_write(struct file *file,
 					       const char __user *ubuf,
 					       size_t count, loff_t *ppos)
@@ -4240,14 +4285,20 @@ static ssize_t sep_dbg_arts_save_reject_write(struct file *file,
 	char buf[16];
 	int ret;
 
-	if (!count || count >= sizeof(buf) || copy_from_user(buf, ubuf, count))
+	if (!count || count >= sizeof(buf))
 		return -EINVAL;
+	if (copy_from_user(buf, ubuf, count))
+		return -EFAULT;
 	buf[count] = '\0';
-	if (strcmp(strim(buf), "reject"))
-		return -EINVAL;
-
-	ret = sep_arts_save_reject(sep);
-	return ret ? ret : count;
+	if (!strcmp(strim(buf), "reject")) {
+		ret = sep_arts_save_reject(sep);
+		return ret ? ret : count;
+	}
+	if (!strcmp(strim(buf), "abort")) {
+		ret = sep_arts_save_abort_locked(sep);
+		return ret ? ret : count;
+	}
+	return -EINVAL;
 }
 
 static const struct file_operations sep_dbg_arts_save_reject_fops = {
@@ -4276,7 +4327,7 @@ static int sep_raw_wait(struct sep_a9 *sep)
 	bool paused = false;
 
 	for (;;) {
-		bool save_wait;
+		bool save_wait, aborted;
 		s64 left_ms;
 		unsigned long slice;
 
@@ -4284,12 +4335,16 @@ static int sep_raw_wait(struct sep_a9 *sep)
 			return 0;
 		mutex_lock(&sep->lock);
 		save_wait = sep_arts_save_blocks_timeout(&sep->arts_save);
+		aborted = sep->arts_save.aborted;
 		mutex_unlock(&sep->lock);
+		if (aborted)
+			return -ECANCELED;
 		if (save_wait) {
 			paused = true;
 			slice = msecs_to_jiffies(50);
 		} else {
 			if (paused) {
+				/* Disposition time is outside the transaction budget. */
 				deadline = ktime_add_ms(ktime_get(), SEP_RAW_TIMEOUT_MS);
 				paused = false;
 			}
