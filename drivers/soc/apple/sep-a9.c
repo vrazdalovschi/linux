@@ -1268,11 +1268,21 @@ static int sep_arts_save_export_advance(struct sep_arts_save_state *state,
 static int sep_arts_save_prepare_failure_reply(
 		struct sep_arts_save_state *state, u64 *reply)
 {
+	struct sep_arts_save_record *record;
+
 	*reply = 0;
 	if (!state->pending)
 		return -ENODATA;
-	if (state->overflow || state->stored != 1)
+	if (state->overflow || !state->stored)
 		return -EOVERFLOW;
+	/*
+	 * Reply to the newest retained SAVE: every request is answered
+	 * exactly once (reply_attempted re-arms per request), and iOS
+	 * answers each SAVE it receives the same way. Earlier requests
+	 * stay retained for recovery; a reply to the newest is safe
+	 * because the SEP tracks the counter, not our copy.
+	 */
+	record = &state->record[state->stored - 1];
 	/*
 	 * A reject must not claim a copy nobody kept, so it requires the
 	 * export. Success keeps the ART in driver RAM regardless of the
@@ -1280,16 +1290,14 @@ static int sep_arts_save_prepare_failure_reply(
 	 * the reply latency then stays far below the multi-second gap
 	 * an export-over-USB first would add.
 	 */
-	if (!state->record[0].raw_len)
+	if (!record->raw_len)
 		return -EPERM;
-	if (state->reply_mode != SEP_ARTS_REPLY_SUCCESS &&
-	    !state->record[0].exported)
+	if (state->reply_mode != SEP_ARTS_REPLY_SUCCESS && !record->exported)
 		return -EPERM;
 	if (state->reply_attempted)
 		return -EALREADY;
 
-	*reply = sep_arts_save_reply_word(state->record[0].request,
-					  state->reply_mode);
+	*reply = sep_arts_save_reply_word(record->request, state->reply_mode);
 	return 0;
 }
 
