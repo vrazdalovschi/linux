@@ -1273,7 +1273,17 @@ static int sep_arts_save_prepare_failure_reply(
 		return -ENODATA;
 	if (state->overflow || state->stored != 1)
 		return -EOVERFLOW;
-	if (!state->record[0].raw_len || !state->record[0].exported)
+	/*
+	 * A reject must not claim a copy nobody kept, so it requires the
+	 * export. Success keeps the ART in driver RAM regardless of the
+	 * host-side copy, so it may reply first and export afterwards;
+	 * the reply latency then stays far below the multi-second gap
+	 * an export-over-USB first would add.
+	 */
+	if (!state->record[0].raw_len)
+		return -EPERM;
+	if (state->reply_mode != SEP_ARTS_REPLY_SUCCESS &&
+	    !state->record[0].exported)
 		return -EPERM;
 	if (state->reply_attempted)
 		return -EALREADY;
