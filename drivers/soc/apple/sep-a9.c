@@ -1083,6 +1083,9 @@ static bool sep_sbio_cmd_blocked(u32 cmd)
 #define SEP_ARTS_OP_REPLY	0x07		/* request opcode | 1 */
 #define SEP_ARTS_OP_SAVE	0x14		/* SEP asks the AP to persist a new ART */
 #define SEP_ARTS_OP_SAVE_REPLY	0x15		/* SAVE request | reply bit */
+#define SEP_ARTS_TAG_LOAD	0x02		/* second XNU tag-pool entry + 1 */
+#define SEP_ARTS_OP_LOAD	0x02		/* Opcode::ART_LOAD (1) << 1 */
+#define SEP_ARTS_OP_LOAD_REPLY	0x03		/* request opcode | 1 */
 #define SEP_ARTS_TIMEOUT_MS	10000
 #define SEP_ARTS_DER_MIN	10
 #define SEP_ARTS_SAVE_SLOTS	4
@@ -1507,6 +1510,16 @@ struct sep_a9 {
 	int arts_ret;
 	s64 arts_reply_us;
 	ktime_t arts_t0;
+	/* One-shot ART_LOAD staging the ART the ROM already received. Under cfg_lock. */
+	struct completion arts_load_done;
+	enum sep_arts_result arts_load_result;
+	bool arts_load_ran;
+	bool arts_load_waiting;
+	u8 arts_load_reply_param;
+	u64 arts_load_reply_raw;
+	int arts_load_ret;
+	s64 arts_load_reply_us;
+	ktime_t arts_load_t0;
 	/* First unsolicited legacy ART SAVE request. Never auto-acknowledged. */
 	struct sep_arts_save_state arts_save;
 
@@ -1916,6 +1929,17 @@ static void sep_arts_rx(struct sep_a9 *sep, u64 msg)
 	if (sep->arts_ep >= 0 &&
 	    sep_arts_is_save_request(msg, sep->arts_ep)) {
 		sep_arts_save_rx(sep, msg);
+		return;
+	}
+	if (sep->arts_load_waiting && SEP_MSG_GET_EP(msg) == sep->arts_ep &&
+	    SEP_MSG_GET_TAG(msg) == SEP_ARTS_TAG_LOAD &&
+	    SEP_MSG_GET_OP(msg) == SEP_ARTS_OP_LOAD_REPLY) {
+		sep->arts_load_reply_param = SEP_MSG_GET_PARAM(msg);
+		sep->arts_load_reply_raw = msg;
+		sep->arts_load_reply_us = ktime_us_delta(ktime_get(), sep->arts_load_t0);
+		sep->arts_load_result = SEP_ARTS_REPLY;
+		sep->arts_load_waiting = false;
+		complete(&sep->arts_load_done);
 		return;
 	}
 	if (!sep->arts_waiting || SEP_MSG_GET_EP(msg) != sep->arts_ep ||
@@ -4112,6 +4136,151 @@ static const struct file_operations sep_dbg_arts_start_fops = {
 	.open = simple_open,
 	.read = sep_dbg_arts_start_read,
 	.write = sep_dbg_arts_start_write,
+};
+
+/*
+ * One-shot ART_LOAD (tag 2, op 2) staging the same ART DER the ROM already
+ * received through boot-art. AppleSEPARTStorageService sends it right after
+ * a successful MANIFEST; sepOS holds sbio, sks and sse back until the arts
+ * service has both the manifest and the ART (phase 4 attempt 3 evidence).
+ * Uses the ART copy kept from the boot-art write; stages nothing new.
+ */
+static int sep_arts_load_start(struct sep_a9 *sep)
+{
+	struct sep_ep *e;
+	unsigned long left;
+	u32 before;
+	int ep, ret;
+
+	if (!sep->running)
+		return -ENXIO;
+	if (sep->arts_load_ran)
+		return -EALREADY;
+	if (!sep->arts_ran)
+		return -ENODATA;
+	if (sep->arts_ret)
+		return -EPROTO;
+	if (!sep->art_size)
+		return -ENODATA;
+	ep = sep_find_named_ep(sep, SEP_NAME_ARTS);
+	if (ep < 0)
+		return ep == -1 ? -ENOENT : ep;
+	e = &sep->eps[ep];
+	if (!e->published || !e->send || e->send_len != SEP_ARTS_OOL_SIZE)
+		return -ENODEV;
+
+	before = readl(sep->mbox + SEP_MBOX_SND_STS);
+	if (!(before & SEP_MBOX_STS_EMPTY))
+		return -EBUSY;
+
+	/* This request is one-shot even on timeout: never resend in this boot. */
+	sep->arts_load_ran = true;
+	sep->arts_load_reply_param = 0xff;
+	sep->arts_load_reply_raw = 0;
+	sep->arts_load_reply_us = 0;
+	sep->arts_load_ret = 0;
+	sep->arts_load_result = SEP_ARTS_WAITING;
+	reinit_completion(&sep->arts_load_done);
+	mutex_lock(&sep->lock);
+	sep->arts_load_waiting = true;
+	mutex_unlock(&sep->lock);
+	memset(e->send, 0, e->send_len);
+	memcpy(e->send, sep->art, sep->art_size);
+	dcache_clean_poc((unsigned long)e->send,
+			 (unsigned long)e->send + e->send_len);
+
+	dev_info(sep->dev,
+		 "arts ep %#04x: sending ART_LOAD tag=%#x op=%#x, ART %zu bytes\n",
+		 ep, SEP_ARTS_TAG_LOAD, SEP_ARTS_OP_LOAD, sep->art_size);
+	sep->arts_load_t0 = ktime_get();
+	ret = sep_send_raw(sep, ep, SEP_ARTS_TAG_LOAD, SEP_ARTS_OP_LOAD, 0, 0);
+	if (!ret)
+		ret = sep_tx_drain(sep, before, "arts ART_LOAD");
+	if (ret)
+		goto cancel;
+
+	left = wait_for_completion_timeout(&sep->arts_load_done,
+					   msecs_to_jiffies(SEP_ARTS_TIMEOUT_MS));
+	if (!left) {
+		ret = -ETIMEDOUT;
+		sep->arts_load_result = SEP_ARTS_TIMEOUT;
+		goto cancel;
+	}
+
+	ret = sep->arts_load_reply_param ? -EIO : 0;
+	sep->arts_load_ret = ret;
+	dev_info(sep->dev,
+		 "arts ep %#04x: ART_LOAD reply raw=%016llx param=%#x after %lld us: %s\n",
+		 ep, sep->arts_load_reply_raw, sep->arts_load_reply_param,
+		 sep->arts_load_reply_us, ret ? "SEP rejected" : "success");
+	return ret;
+
+cancel:
+	mutex_lock(&sep->lock);
+	sep->arts_load_waiting = false;
+	mutex_unlock(&sep->lock);
+	sep->arts_load_ret = ret;
+	dev_warn(sep->dev, "arts ep %#04x: ART_LOAD stopped: %d (no retry in this boot)\n",
+		 ep, ret);
+	return ret;
+}
+
+/* echo 1 > arts-load: run the one ART_LOAD. Fails with ENXIO (unarmed),
+ * EALREADY (already run), ENODATA (no MANIFEST, or no boot-art ART staged),
+ * EPROTO (the MANIFEST failed), ENOENT/ENODEV (arts endpoint missing or its
+ * OOL not published at 0x4000), EBUSY (AP->SEP FIFO not empty), ETIMEDOUT or
+ * EIO (no reply / SEP rejected), in that order of preference.
+ */
+static ssize_t sep_dbg_arts_load_write(struct file *file, const char __user *ubuf,
+				   size_t count, loff_t *ppos)
+{
+	struct sep_a9 *sep = file->private_data;
+	char buf[8];
+	unsigned int on;
+	int ret;
+
+	if (sep_xart_blocks_unrelated_io(sep))
+		return -EBUSY;
+
+	if (count >= sizeof(buf) || copy_from_user(buf, ubuf, count))
+		return -EINVAL;
+	buf[count] = '\0';
+	if (kstrtouint(strim(buf), 0, &on) || on != 1)
+		return -EINVAL;
+	mutex_lock(&sep->cfg_lock);
+	ret = sep->xart_exclusive ? -EBUSY : sep_arts_load_start(sep);
+	mutex_unlock(&sep->cfg_lock);
+	return ret ? ret : count;
+}
+
+static ssize_t sep_dbg_arts_load_read(struct file *file, char __user *ubuf,
+				  size_t count, loff_t *ppos)
+{
+	struct sep_a9 *sep = file->private_data;
+	char buf[256];
+	int ep, len;
+
+	if (sep_xart_blocks_unrelated_io(sep))
+		return -EBUSY;
+
+	mutex_lock(&sep->cfg_lock);
+	ep = sep->arts_ran ? sep->arts_ep : -1;
+	len = scnprintf(buf, sizeof(buf),
+			"ran=%d result=%u ret=%d ep=%d art_len=%zu\n"
+			"reply param=%02x raw=%016llx after_us=%lld\n",
+			sep->arts_load_ran, sep->arts_load_result,
+			sep->arts_load_ret, ep, sep->art_size,
+			sep->arts_load_reply_param, sep->arts_load_reply_raw,
+			sep->arts_load_reply_us);
+	mutex_unlock(&sep->cfg_lock);
+	return simple_read_from_buffer(ubuf, count, ppos, buf, len);
+}
+
+static const struct file_operations sep_dbg_arts_load_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.read = sep_dbg_arts_load_read,
+	.write = sep_dbg_arts_load_write,
 };
 
 static ssize_t sep_dbg_arts_save_status_read(struct file *file,
@@ -6724,6 +6893,8 @@ static void sep_debugfs_init(struct sep_a9 *sep)
 			    &sep_dbg_xart_store_fops);
 	debugfs_create_file("arts-start", 0600, sep->dbg, sep,
 			    &sep_dbg_arts_start_fops);
+	debugfs_create_file("arts-load", 0600, sep->dbg, sep,
+			    &sep_dbg_arts_load_fops);
 	debugfs_create_file("arts-save-status", 0400, sep->dbg, sep,
 			    &sep_dbg_arts_save_status_fops);
 	debugfs_create_file("arts-save", 0400, sep->dbg, sep,
@@ -6775,6 +6946,7 @@ static int sep_probe(struct platform_device *pdev)
 	mutex_init(&sep->cfg_lock);
 	init_completion(&sep->gt_ev);
 	init_completion(&sep->arts_done);
+	init_completion(&sep->arts_load_done);
 	init_completion(&sep->raw_done);
 	sep->raw_ep = -1;
 	INIT_DELAYED_WORK(&sep->poll, sep_poll_work);
