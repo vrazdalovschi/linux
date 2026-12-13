@@ -1178,6 +1178,16 @@ static int sep_arts_save_capture(struct sep_arts_save_state *state, u64 request,
 
 	state->count++;
 	state->pending = true;
+	/*
+	 * A later SAVE re-arms the wait. The gate and the timeout pause follow
+	 * the newest request, never an answered one: an operator disposition
+	 * belongs to the request it answered. With the flags reset, a second
+	 * SAVE closes the gate again, blocks transfer deadlines, and accepts a
+	 * fresh abort; only a reply stays impossible once two are retained.
+	 */
+	state->replied = false;
+	state->reply_attempted = false;
+	state->aborted = false;
 	if (state->stored >= SEP_ARTS_SAVE_SLOTS) {
 		state->faults++;
 		state->overflow = true;
