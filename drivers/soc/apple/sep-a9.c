@@ -1088,6 +1088,8 @@ static bool sep_sbio_cmd_blocked(u32 cmd)
 #define SEP_ARTS_OP_LOAD_REPLY	0x03		/* request opcode | 1 */
 #define SEP_ARTS_TIMEOUT_MS	10000
 #define SEP_ARTS_DER_MIN	10
+#define SEP_ARTS_REPLY_REJECT	0	/* reply param 1: the ART was not persisted */
+#define SEP_ARTS_REPLY_SUCCESS	1	/* reply param 0: the ART is treated as persisted */
 #define SEP_ARTS_SAVE_SLOTS	4
 
 /* >>> SEP_ARTS_CORE_BEGIN
@@ -1100,11 +1102,18 @@ static bool sep_arts_is_save_request(u64 msg, u8 arts_ep)
 	       SEP_MSG_GET_OP(msg) == SEP_ARTS_OP_SAVE;
 }
 
-/* A failed persistence result is the only SAVE reply Linux may construct. */
-static u64 sep_arts_save_failure_reply(u64 request)
+/*
+ * The only SAVE replies Linux may construct: an operator-selected disposition
+ * echoed against the request word, exactly as iOS builds it (request word,
+ * reply bit set, param in byte 3, ep/tag/data echoed). Reject answers param 1
+ * ("not persisted"); success answers param 0 ("persisted") while Linux keeps
+ * the ART in RAM only. Default is reject.
+ */
+static u64 sep_arts_save_reply_word(u64 request, u8 mode)
 {
-	return (request & 0xffffffff0000ffffULL) |
-	       SEP_MSG_OP(SEP_ARTS_OP_SAVE_REPLY) | SEP_MSG_PARAM(1);
+	u64 reply = (request & 0xffffffff0000ffffULL) |
+		    SEP_MSG_OP(SEP_ARTS_OP_SAVE_REPLY);
+	return mode == SEP_ARTS_REPLY_SUCCESS ? reply : reply | SEP_MSG_PARAM(1);
 }
 
 static int sep_arts_der_length(const u8 *der, size_t capacity, size_t *length)
@@ -1160,6 +1169,7 @@ struct sep_arts_save_state {
 	bool reply_attempted;
 	bool replied;
 	bool aborted;
+	u8 reply_mode;	/* operator disposition: reject or success */
 	int reply_ret;
 };
 
@@ -1268,7 +1278,8 @@ static int sep_arts_save_prepare_failure_reply(
 	if (state->reply_attempted)
 		return -EALREADY;
 
-	*reply = sep_arts_save_failure_reply(state->record[0].request);
+	*reply = sep_arts_save_reply_word(state->record[0].request,
+					  state->reply_mode);
 	return 0;
 }
 
@@ -4311,14 +4322,14 @@ static ssize_t sep_dbg_arts_save_status_read(struct file *file,
 {
 	struct sep_a9 *sep = file->private_data;
 	struct sep_arts_save_record *record;
-	char buf[320];
+	char buf[384];
 	int len;
 
 	mutex_lock(&sep->lock);
 	record = sep->arts_save.stored ?
 		 &sep->arts_save.record[sep->arts_save.stored - 1] : NULL;
 	len = scnprintf(buf, sizeof(buf),
-			"pending=%u stored=%u overflow=%u last_valid=%u last_exported=%u last_raw_len=%zu last_der_len=%zu requests=%u faults=%u last_tag=%#x last_data=%#x reply_attempted=%u reply_sent=%u aborted=%u reply_result=1 reply_ret=%d\n",
+			"pending=%u stored=%u overflow=%u last_valid=%u last_exported=%u last_raw_len=%zu last_der_len=%zu requests=%u faults=%u last_tag=%#x last_data=%#x reply_attempted=%u reply_sent=%u aborted=%u reply_result=1 reply_ret=%d reply_mode=%u\n",
 			sep->arts_save.pending, sep->arts_save.stored,
 			sep->arts_save.overflow, record ? record->valid : 0,
 			record ? record->exported : 0,
@@ -4329,7 +4340,8 @@ static ssize_t sep_dbg_arts_save_status_read(struct file *file,
 			record ? SEP_MSG_GET_DATA(record->request) : 0,
 			sep->arts_save.reply_attempted,
 			sep->arts_save.replied, sep->arts_save.aborted,
-			sep->arts_save.reply_ret);
+			sep->arts_save.reply_ret,
+			sep->arts_save.reply_mode);
 	mutex_unlock(&sep->lock);
 	return simple_read_from_buffer(ubuf, count, ppos, buf, len);
 }
@@ -4520,6 +4532,39 @@ static const struct file_operations sep_dbg_arts_save_reject_fops = {
 	.owner = THIS_MODULE,
 	.open = simple_open,
 	.write = sep_dbg_arts_save_reject_write,
+};
+
+static ssize_t sep_dbg_arts_reply_mode_write(struct file *file,
+					     const char __user *ubuf,
+					     size_t count, loff_t *ppos)
+{
+	struct sep_a9 *sep = file->private_data;
+	char buf[16];
+	u8 mode;
+
+	if (!count || count >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, ubuf, count))
+		return -EFAULT;
+	if (!strcmp(strim(buf), "reject"))
+		mode = SEP_ARTS_REPLY_REJECT;
+	else if (!strcmp(strim(buf), "success"))
+		mode = SEP_ARTS_REPLY_SUCCESS;
+	else
+		return -EINVAL;
+	mutex_lock(&sep->lock);
+	sep->arts_save.reply_mode = mode;
+	mutex_unlock(&sep->lock);
+	dev_info(sep->dev, "arts save reply mode: %s\n",
+		 mode == SEP_ARTS_REPLY_SUCCESS ? "success" : "reject");
+	*ppos = count;
+	return count;
+}
+
+static const struct file_operations sep_dbg_arts_reply_mode_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.write = sep_dbg_arts_reply_mode_write,
 };
 
 /*
@@ -6923,6 +6968,8 @@ static void sep_debugfs_init(struct sep_a9 *sep)
 			    &sep_dbg_arts_save_fops);
 	debugfs_create_file("arts-save-reject", 0200, sep->dbg, sep,
 			    &sep_dbg_arts_save_reject_fops);
+	debugfs_create_file("arts-save-reply-mode", 0200, sep->dbg, sep,
+			    &sep_dbg_arts_reply_mode_fops);
 	debugfs_create_file("start", 0200, sep->dbg, sep, &sep_dbg_start_fops);
 	debugfs_create_file("fifo", 0444, sep->dbg, sep, &sep_dbg_fifo_fops);
 	debugfs_create_file("xfer", 0600, sep->dbg, sep, &sep_dbg_xfer_fops);
