@@ -4556,6 +4556,7 @@ static ssize_t sep_dbg_arts_reply_mode_write(struct file *file,
 		return -EINVAL;
 	if (copy_from_user(buf, ubuf, count))
 		return -EFAULT;
+	buf[count] = '\0';
 	if (!strcmp(strim(buf), "reject"))
 		mode = SEP_ARTS_REPLY_REJECT;
 	else if (!strcmp(strim(buf), "success"))
