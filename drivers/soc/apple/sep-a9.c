@@ -1292,6 +1292,18 @@ static bool sep_arts_save_blocks_timeout(const struct sep_arts_save_state *state
 	return state->pending && !state->replied;
 }
 
+/*
+ * An unanswered SAVE holds every endpoint: the SEP waits for its reply before
+ * any later request. The operator's reject reply releases that wait, so the
+ * gate opens once replied is set without an abort. An abort deliberately
+ * answers nothing and keeps the gate.
+ */
+static bool sep_arts_save_gates_traffic(const struct sep_arts_save_state *state)
+{
+	return READ_ONCE(state->pending) &&
+	       !(READ_ONCE(state->replied) && !READ_ONCE(state->aborted));
+}
+
 /* <<< SEP_ARTS_CORE_END */
 
 enum sep_arts_result {
@@ -2344,13 +2356,13 @@ static noinline int sep_post_word(struct sep_a9 *sep, u64 msg,
 
 	if (mode == SEP_TX_NORMAL && !sep->running)
 		return -ENXIO;
-	if (mode == SEP_TX_NORMAL && READ_ONCE(sep->arts_save.pending))
+	if (mode == SEP_TX_NORMAL && sep_arts_save_gates_traffic(&sep->arts_save))
 		return -ESHUTDOWN;
 
 	mutex_lock(&sep->tx_lock);
 	if (mode == SEP_TX_NORMAL) {
 		mutex_lock(&sep->lock);
-		if (sep->arts_save.pending) {
+		if (sep_arts_save_gates_traffic(&sep->arts_save)) {
 			mutex_unlock(&sep->lock);
 			mutex_unlock(&sep->tx_lock);
 			return -ESHUTDOWN;
@@ -3201,7 +3213,7 @@ static int sep_sbio_notifications(struct apple_sep_a9_notification *notification
 		return -ENODEV;
 	if (READ_ONCE(sep->xart_exclusive))
 		return -EBUSY;
-	if (READ_ONCE(sep->arts_save.pending))
+	if (sep_arts_save_gates_traffic(&sep->arts_save))
 		return -ESHUTDOWN;
 
 	mutex_lock(&sep->lock);
@@ -3209,7 +3221,7 @@ static int sep_sbio_notifications(struct apple_sep_a9_notification *notification
 		ret = -EBUSY;
 		goto out;
 	}
-	if (sep->arts_save.pending) {
+	if (sep_arts_save_gates_traffic(&sep->arts_save)) {
 		ret = -ESHUTDOWN;
 		goto out;
 	}
